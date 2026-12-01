@@ -15,9 +15,11 @@ export function project(def: CompiledDefinition, state: LogicalState, options: P
   const graph = new EntityGraph(def, state);
   const allowed = new Set<string>();
   if (options.paths?.length) for (const requested of options.paths) {
-    const parts = requested.includes('*') && !requested.startsWith('@') ? undefined : graph.resolve(requested);
-    if (parts) allowed.add(pointer(parts));
-    else for (const found of expand(state.data, requested)) allowed.add(pointer(found.parts));
+    if (!requested.includes('*')) allowed.add(pointer(graph.resolve(requested)));
+    else if (requested.startsWith('@')) {
+      const parts = requested.split('.'), root = graph.resolve(parts[0]!);
+      for (const found of expand(state.data, [...root, ...parts.slice(1)].join('.'))) allowed.add(pointer(found.parts));
+    } else for (const found of expand(state.data, requested)) allowed.add(pointer(found.parts));
   }
   if (options.paths?.length && !allowed.size) return {};
   function walk(value: any, parts: string[]): any {
@@ -122,23 +124,28 @@ export function registerMacros(registry: MacroRegistry, read: () => { definition
         // The request still goes out; SOLVE tells the player this turn is not tracked.
         let snapshot: ReturnType<typeof read>;
         try { snapshot = read(); } catch { return ''; }
-        const arg = String(ctx.unnamedArgs?.[0] ?? '').trim();
-        if (name === 'solve_schema') return schemaText(snapshot.definition, snapshot.state);
-        if (name === 'solve_guide') return guide(snapshot.definition, snapshot.state, arg || undefined);
-        if (name === 'solve_feedback') return snapshot.feedback.length ? JSON.stringify(snapshot.feedback) : '';
-        if (name === 'solve_val') {
-          const graph = new EntityGraph(snapshot.definition, snapshot.state), parts = graph.resolve(arg);
-          if (dormant(snapshot.definition, snapshot.state, parts)) fail('MODULE_DORMANT', '宏不能读取休眠字段');
-          for (const [name, module] of Object.entries(snapshot.definition.modules ?? {})) {
-            if (isModuleEnabled(snapshot.definition, snapshot.state, name)) continue;
-            if (module.paths.some(pattern => expand(snapshot.state.data, pattern).some(found => covered(pointer(parts), found.parts)))) fail('MODULE_DORMANT', '宏不能整体读取包含休眠字段的父对象');
+        try {
+          const arg = String(ctx.unnamedArgs?.[0] ?? '').trim();
+          if (name === 'solve_schema') return schemaText(snapshot.definition, snapshot.state);
+          if (name === 'solve_guide') return guide(snapshot.definition, snapshot.state, arg || undefined);
+          if (name === 'solve_feedback') return snapshot.feedback.length ? JSON.stringify(snapshot.feedback) : '';
+          if (name === 'solve_val') {
+            const graph = new EntityGraph(snapshot.definition, snapshot.state), parts = graph.resolve(arg);
+            if (dormant(snapshot.definition, snapshot.state, parts)) fail('MODULE_DORMANT', '宏不能读取休眠字段');
+            for (const [mod, module] of Object.entries(snapshot.definition.modules ?? {})) {
+              if (isModuleEnabled(snapshot.definition, snapshot.state, mod)) continue;
+              if (module.paths.some(pattern => expand(snapshot.state.data, pattern).some(found => covered(pointer(parts), found.parts)))) fail('MODULE_DORMANT', '宏不能整体读取包含休眠字段的父对象');
+            }
+            const value = at(snapshot.state.data, parts);
+            return typeof value === 'string' ? value : JSON.stringify(value);
           }
-          const value = at(snapshot.state.data, parts);
-          return typeof value === 'string' ? value : JSON.stringify(value);
+          const options = ['full', 'narrative', 'operator', ...Object.keys(snapshot.definition.views ?? {})].includes(arg)
+            ? { view: arg } : arg ? { paths: arg.split(',').map(p => p.trim()) } : {};
+          return name === 'solve_json' ? toJson(snapshot.definition, snapshot.state, options) : toToon(snapshot.definition, snapshot.state, options);
+        } catch (err) {
+          if ((err as { code?: string })?.code === 'MODULE_DORMANT') throw err;
+          return '';
         }
-        const options = ['full', 'narrative', 'operator', ...Object.keys(snapshot.definition.views ?? {})].includes(arg)
-          ? { view: arg } : arg ? { paths: arg.split(',').map(p => p.trim()) } : {};
-        return name === 'solve_json' ? toJson(snapshot.definition, snapshot.state, options) : toToon(snapshot.definition, snapshot.state, options);
       }
     });
     if (registered === null || registered === false) fail('MACRO_REGISTRATION', `宿主拒绝注册宏：${name}`);

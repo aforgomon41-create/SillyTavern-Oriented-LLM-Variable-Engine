@@ -71,11 +71,12 @@ export class ImageService {
 
   // ── index (chat metadata) ──
 
-  private stored(create = false): Stored | undefined {
+  private stored(create = false, expectedChat?: string): Stored | undefined {
+    if (expectedChat !== undefined && this.chatId() !== expectedChat) return undefined;
     const meta = this.ctx()?.chatMetadata;
     if (!meta) return undefined;
     const cur = meta[META];
-    if (cur && cur.v === 1 && cur.entries) return cur as Stored;
+    if (cur && cur.v === 1 && cur.entries && typeof cur.folder === 'string' && /^solve-[a-z0-9]+$/u.test(cur.folder)) return cur as Stored;
     if (!create) return undefined;
     const fresh: Stored = { v: 1, folder: 'solve-' + hash(this.chatId() || String(Date.now())), entries: {} };
     meta[META] = fresh; return fresh;
@@ -120,6 +121,12 @@ export class ImageService {
 
   // ── generation ──
 
+  dispose(): void {
+    for (const c of this.controllers.values()) c.abort();
+    this.controllers.clear();
+    this.jobs.clear();
+    this.listeners.clear();
+  }
   cancel(key: string) {
     const id = this.chatId() + '|' + key;
     this.controllers.get(id)?.abort();
@@ -137,15 +144,25 @@ export class ImageService {
     this.jobs.set(id, job); this.notify();
     const abort = new AbortController(); this.controllers.set(id, abort);
     this.queue = this.queue.then(async () => {
-      if (abort.signal.aborted || this.jobs.get(id) !== job) return;
-      const plugin = this.pick(prefs);
-      if (!plugin) { this.fail(id, job, prefs.plugin === 'auto' ? '没有可用的生图插件：请安装并配置一个生图插件，或启用酒馆自带的「图像生成」' : `「${PLUGIN_LABELS[prefs.plugin]}」没有安装或未加载`); return; }
-      job.status = 'running'; job.plugin = plugin; this.notify();
       try {
+        if (abort.signal.aborted || this.jobs.get(id) !== job || this.chatId() !== chat) {
+          if (this.jobs.get(id) === job) { this.jobs.delete(id); this.notify(); }
+          return;
+        }
+        const plugin = this.pick(prefs);
+        if (!plugin) { this.fail(id, job, prefs.plugin === 'auto' ? '没有可用的生图插件：请安装并配置一个生图插件，或启用酒馆自带的「图像生成」' : `「${PLUGIN_LABELS[prefs.plugin]}」没有安装或未加载`); return; }
+        job.status = 'running'; job.plugin = plugin; this.notify();
         const got = await withTimeout(this.draw(plugin, text, shape, abort.signal, p => { job.progress = p; this.notify(); }), TIMEOUT, abort);
-        const url = await this.keep(got, key);
-        if (this.chatId() !== chat) { this.jobs.delete(id); return; }  // the chat changed meanwhile: its index is gone
-        const store = this.stored(true)!;
+        if (abort.signal.aborted) throw new Error('已取消');
+        if (this.chatId() !== chat) { this.jobs.delete(id); this.notify(); return; }
+        const url = await this.keep(got, key, chat, abort.signal);
+        if (abort.signal.aborted || this.chatId() !== chat) {
+          if (/^\/user\/images\//u.test(url)) await this.deleteFile(url);
+          if (this.jobs.get(id) === job) { this.jobs.delete(id); this.notify(); }
+          return;
+        }
+        const store = this.stored(true, chat);
+        if (!store) { this.jobs.delete(id); this.notify(); return; }
         const r = (store.entries[key] ??= { versions: [], current: 0 });
         r.versions.push({ url, prompt: text, plugin, at: Date.now() });
         r.current = r.versions.length - 1;
@@ -168,8 +185,9 @@ export class ImageService {
     const [width, height] = SIZES[shape];
     switch (plugin) {
       case 'st': {
-        // The built-in extension adds the player's style prefix and negative prompt itself.
-        const escaped = prompt.replace(/\\/gu, '\\\\').replace(/\|/gu, '\\|').replace(/\{\{/gu, '{ {').replace(/\{:/gu, '{ :');
+        // Sanitize control chars, nested {{ / {: macros, quotes, and key=value named-arg injection.
+        let escaped = prompt.replace(/[\r\n\t\u0000-\u001f\u007f]+/gu, ' ').replace(/\\/gu, '\\\\').replace(/\|/gu, '\\|').replace(/"/gu, '\'').replace(/\b([a-zA-Z_][\w-]*)=/gu, '$1:');
+        while (/\{\{|\{:/u.test(escaped)) escaped = escaped.replace(/\{\{/gu, '{ {').replace(/\{:/gu, '{ :');
         const result = await ctx.executeSlashCommandsWithOptions(`/imagine quiet=true gallery=false ${escaped}`, { handleExecutionErrors: false, handleParserErrors: false });
         if (result?.isError) throw new Error(result.errorMessage || '酒馆图像生成出错');
         const pipe = String(result?.pipe ?? '');
@@ -202,25 +220,42 @@ export class ImageService {
           const stop = () => done(() => reject(new Error('已取消')));
           events.on('generate-image-response', on); events.on('generate_image_response', on);
           signal.addEventListener('abort', stop);
-          void events.emit('generate-image-request', { id, prompt, width, height });
+          Promise.resolve().then(() => events.emit('generate-image-request', { id, prompt, width, height }))
+            .catch(err => done(() => reject(err instanceof Error ? err : new Error(String(err)))));
         });
       }
     }
   }
   /** Store a result under user/images/<folder>/ and return its server path. */
-  private async keep(got: string | Blob, key: string): Promise<string> {
-    // The built-in extension saves into user/images/ itself: move the file into this chat's folder.
+  private async keep(got: string | Blob, key: string, expectedChat: string, signal?: AbortSignal): Promise<string> {
     let moved: string | undefined;
-    if (typeof got === 'string' && /^\/?user\/images\//u.test(got)) { moved = got.startsWith('/') ? got : '/' + got; got = moved; }
     let blob: Blob;
     if (typeof got === 'string') {
-      try { const res = await this.scope.fetch(got); if (!res.ok) throw new Error(String(res.status)); blob = await res.blob(); }
-      catch { if (moved) return moved; if (/^https?:/u.test(got)) return got; throw new Error('拿不到生成的图片'); }
+      const trimmed = got.trim();
+      const isUserImg = /^\/?user\/images\//u.test(trimmed) && !trimmed.split(/[?#]/u)[0]!.split('/').includes('..');
+      const isDataImg = /^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/iu.test(trimmed);
+      const isBlob = /^blob:/iu.test(trimmed);
+      const isHttp = /^https?:\/\//iu.test(trimmed);
+      if (!isUserImg && !isDataImg && !isBlob && !isHttp) throw new Error('不支持的图片来源');
+      if (isUserImg) { moved = trimmed.startsWith('/') ? trimmed : '/' + trimmed; got = moved; }
+      else got = trimmed;
+      try {
+        const res = await this.scope.fetch(got, { ...(isHttp ? { credentials: 'omit' } : {}), ...(signal ? { signal } : {}) });
+        if (!res.ok) throw new Error(String(res.status));
+        blob = await res.blob();
+      } catch {
+        if (moved) return moved;
+        if (isHttp) return got;
+        throw new Error('拿不到生成的图片');
+      }
     } else blob = got;
+    if (blob.type && /svg|html|xml/iu.test(blob.type)) throw new Error('拒绝非位图图片格式');
+    const store = this.stored(true, expectedChat);
+    if (!store) throw new Error('聊天已切换');
     const ctx = this.ctx();
-    const format = (/image\/(png|jpe?g|webp|gif)/u.exec(blob.type)?.[1] ?? 'png').replace('jpg', 'jpeg');
+    const format = (/image\/(png|jpe?g|webp|gif|avif)/u.exec(blob.type)?.[1] ?? 'png').replace('jpg', 'jpeg');
     const base64 = await toBase64(blob);
-    const folder = this.stored(true)!.folder;
+    const folder = store.folder;
     const filename = key.replace(/[^\w-]+/gu, '_').slice(0, 60) + '_' + Date.now().toString(36);
     const res = await this.scope.fetch('/api/images/upload', { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify({ image: base64, format, ch_name: folder, filename }) });
     if (!res.ok) throw new Error(`保存图片失败（${res.status}）`);
@@ -230,7 +265,7 @@ export class ImageService {
     return path.startsWith('/') ? path : '/' + path;
   }
   private async deleteFile(url: string) {
-    if (!/^\/user\/images\//u.test(url)) return;
+    if (!/^\/user\/images\//u.test(url) || url.split(/[?#]/u)[0]!.split('/').includes('..')) return;
     try { await this.scope.fetch('/api/images/delete', { method: 'POST', headers: this.ctx().getRequestHeaders(), body: JSON.stringify({ path: url }) }); } catch { /* already gone */ }
   }
 }
@@ -243,5 +278,16 @@ async function toBase64(blob: Blob): Promise<string> {
 }
 function withTimeout<T>(task: Promise<T>, ms: number, abort: AbortController): Promise<T> {
   let timer: any;
-  return Promise.race([task, new Promise<T>((_, reject) => { timer = setTimeout(() => { abort.abort(); reject(new Error('生图超时')); }, ms); })]).finally(() => clearTimeout(timer));
+  let onAbort: (() => void) | undefined;
+  return Promise.race([
+    task,
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => { abort.abort(); reject(new Error('生图超时')); }, ms);
+      onAbort = () => reject(new Error('已取消'));
+      abort.signal.addEventListener('abort', onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    clearTimeout(timer);
+    if (onAbort) abort.signal.removeEventListener('abort', onAbort);
+  });
 }

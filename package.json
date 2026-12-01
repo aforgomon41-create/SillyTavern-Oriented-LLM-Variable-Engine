@@ -23,6 +23,7 @@
     "test": "tsx --test --test-reporter=spec tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
+    "build:pages": "npm run build && node scripts/build-pages.mjs",
     "dev": "npm run build && node scripts/dev.mjs",
     "test:host": "tsx scripts/test-host.ts",
     "test:world-info:host": "tsx scripts/test-world-info-host.ts",

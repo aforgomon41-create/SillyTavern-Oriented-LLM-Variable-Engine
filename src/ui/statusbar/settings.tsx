@@ -8,10 +8,13 @@
  */
 import * as React from 'react';
 import { useKit } from '../kit.js';
+import { isSafeMediaUrl } from '../../features.js';
 import { dormant } from '../../schema.js';
 import type { BgmTrack, ListLimit, ModuleSpec, SettingsPatch } from '../../types.js';
-import { useModel } from './fields.js';
+import { ModelContext, useModel } from './fields.js';
 import { part, solve, useWide } from './widgets.js';
+
+const safeDecode = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 import type { InteractResult } from './interact.js';
 import type { BgmView } from './views.js';
 import { UpdateSection, type UpdateHost } from './update.js';
@@ -75,22 +78,28 @@ const SECTIONS: { id: Section; label: string; note: string }[] = [
   { id: 'music', label: '音乐', note: '本机' },
 ];
 
-export function SettingsBody({ host, bgm, onBack }: { host: SettingsHost; bgm?: BgmView; onBack: () => void }) {
-  const K = useKit(), m = useModel();
+export function SettingsBody({ host, bgm, onBack, backLabel }: { host: SettingsHost; bgm?: BgmView; onBack: () => void; backLabel?: string }) {
+  const K = useKit(), m = React.useContext(ModelContext);
   const [box, wide] = useWide(900);
-  const sections = SECTIONS.filter(s => s.id !== 'delta' || deltaRows(m).length).filter(s => s.id !== 'music' || bgm || host.tracks).filter(s => s.id !== 'update' || host.update).filter(s => s.id !== 'structure' || host.structure)
-    .filter(s => s.id !== 'images' || (host.images && imageFields(m).length));
-  const [current, setCurrent] = React.useState<Section>(() => sections.some(x => x.id === host.section) ? host.section as Section : 'modules');
+  const sections = SECTIONS
+    .filter(s => m || (s.id !== 'modules' && s.id !== 'images' && s.id !== 'lists' && s.id !== 'delta'))
+    .filter(s => s.id !== 'delta' || (m ? deltaRows(m).length : 0))
+    .filter(s => s.id !== 'music' || bgm || host.tracks)
+    .filter(s => s.id !== 'update' || host.update)
+    .filter(s => s.id !== 'structure' || host.structure)
+    .filter(s => s.id !== 'images' || (m && host.images && imageFields(m).length));
+  const [current, setCurrent] = React.useState<Section>(() => sections.some(x => x.id === host.section) ? host.section as Section : (sections[0]?.id ?? 'display'));
+  const active = sections.some(x => x.id === current) ? current : (sections[0]?.id ?? 'display');
   const [status, setStatus] = React.useState<{ text: string; tone?: 'error' } | undefined>();
   const report = (r: InteractResult, done: string) => setStatus(r.ok ? { text: done } : { text: r.error, tone: 'error' });
   const body = (id: Section) => (
     <div {...solve('settings-section', { section: id })}>
-      {id === 'modules' ? <Modules host={host} report={report} />
-        : id === 'images' ? <Images host={host} report={report} />
-        : id === 'lists' ? <Limits host={host} report={report} kind="lists" />
-        : id === 'delta' ? <Limits host={host} report={report} kind="delta" />
-        : id === 'structure' ? <StructureSection host={host.structure!} />
-        : id === 'update' ? <UpdateSection host={host.update!} />
+      {id === 'modules' && m ? <Modules host={host} report={report} />
+        : id === 'images' && m ? <Images host={host} report={report} />
+        : id === 'lists' && m ? <Limits host={host} report={report} kind="lists" />
+        : id === 'delta' && m ? <Limits host={host} report={report} kind="delta" />
+        : id === 'structure' && host.structure ? <StructureSection host={host.structure} />
+        : id === 'update' && host.update ? <UpdateSection host={host.update} />
         : id === 'display' ? <Display host={host} />
         : <Music host={host} {...(bgm ? { bgm } : {})} />}
     </div>
@@ -98,19 +107,19 @@ export function SettingsBody({ host, bgm, onBack }: { host: SettingsHost; bgm?: 
   return (
     <div ref={box} {...solve('settings', { layout: wide ? 'sidebar' : 'tabs' })}>
       <div {...part('head')}>
-        <K.Button size="sm" variant="ghost" onClick={onBack}>‹ 返回状态栏</K.Button>
+        <K.Button size="sm" variant="ghost" onClick={onBack}>{backLabel ?? '‹ 返回状态栏'}</K.Button>
         <strong>设置</strong>
         {host.locked ? <span {...part('locked')}>{host.locked}</span> : null}
         {status ? <span {...part('status')} data-tone={status.tone} role="status">{status.text}</span> : null}
       </div>
       {wide ? (
         <div {...part('split')}>
-          <div {...part('nav')}><K.NavList layout="sidebar" label="设置" current={current} onSelect={id => setCurrent(id as Section)}
+          <div {...part('nav')}><K.NavList layout="sidebar" label="设置" current={active} onSelect={id => setCurrent(id as Section)}
             items={sections.map(s => ({ id: s.id, label: s.label, meta: s.note }))} /></div>
-          <div {...part('main')} role="region" aria-label={sections.find(s => s.id === current)?.label}>{body(current)}</div>
+          <div {...part('main')} role="region" aria-label={sections.find(s => s.id === active)?.label}>{body(active)}</div>
         </div>
       ) : (
-        <K.Tabs label="设置" mode="scroll" value={current} onValueChange={v => setCurrent(v as Section)}
+        <K.Tabs label="设置" mode="scroll" value={active} onValueChange={v => setCurrent(v as Section)}
           items={sections.map(s => ({ value: s.id, label: s.label, content: body(s.id) }))} />
       )}
     </div>
@@ -397,18 +406,18 @@ function Display({ host }: { host: SettingsHost }) {
 // ── 音乐 ──
 
 function Music({ host, bgm }: { host: SettingsHost; bgm?: BgmView }) {
-  const K = useKit(), m = useModel();
-  const author = (m.def.bgm?.library ?? []) as BgmTrack[];
+  const K = useKit(), m = React.useContext(ModelContext);
+  const author = (m?.def.bgm?.library ?? []) as BgmTrack[];
   const mine = host.tracks?.list ?? [];
   const moods = [...new Set([...author, ...mine].flatMap(t => t.moods))];
   const [title, setTitle] = React.useState(''), [url, setUrl] = React.useState(''), [picked, setPicked] = React.useState<string[]>([]);
-  const okUrl = /^(?:https?:|blob:|data:audio\/|\/)/u.test(url.trim());
+  const okUrl = isSafeMediaUrl(url.trim(), 'audio');
   const Text = K.TextField;
   const field = (props: Omit<React.InputHTMLAttributes<HTMLInputElement>, "size">) => Text ? <Text size="sm" {...props} /> : <input {...props} />;
   const add = () => { if (!okUrl || !host.tracks) return; host.tracks.add({ url: url.trim(), ...(title.trim() ? { title: title.trim() } : {}), moods: picked }); setTitle(''); setUrl(''); setPicked([]); };
   const row = (t: BgmTrack, own: boolean) => (
     <li key={(own ? 'mine:' : '') + t.id} {...solve('track')}>
-      <span {...part('title')}>{t.title ?? decodeURIComponent(t.url.split('/').pop() ?? t.url)}</span>
+      <span {...part('title')}>{t.title ?? safeDecode(t.url.split('/').pop() ?? t.url)}</span>
       <span {...part('moods')}>{t.moods.length ? t.moods.map(x => <K.Badge key={x}>{x}</K.Badge>) : <small>只按地点</small>}</span>
       {own ? <K.Button size="sm" variant="ghost" onClick={() => host.tracks?.remove(t.id)} aria-label={'删除 ' + (t.title ?? t.url)}>删除</K.Button> : <span />}
     </li>

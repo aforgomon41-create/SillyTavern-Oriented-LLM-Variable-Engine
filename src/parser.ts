@@ -1,7 +1,7 @@
 import { jsonrepair } from 'jsonrepair';
-import { assertJson, fail } from './json.js';
+import { assertJson, canonical, fail } from './json.js';
 import { OPERATORS } from './engine.js';
-import type { Batch } from './types.js';
+import type { Action, Batch, Commit } from './types.js';
 
 const TAGS = ['solve_operate', 'solve_mutual_operate'] as const;
 export function parseOperations(text: string): Batch {
@@ -42,9 +42,25 @@ export function extractRawBlocks(text: string): { model?: string; mutual?: strin
   }
   return out;
 }
+function replaceBlocks(text: string, onBlock: (mutual: boolean, body: string) => string): string {
+  // Linear indexOf scan avoids O(n^2) regex backtracking on repeated unclosed tags.
+  let out = '', cursor = 0;
+  for (;;) {
+    const a = text.indexOf('<solve_operate>', cursor), b = text.indexOf('<solve_mutual_operate>', cursor);
+    const start = a < 0 ? b : b < 0 ? a : Math.min(a, b);
+    if (start < 0) return out + text.slice(cursor);
+    const mutual = start === b;
+    const open = mutual ? '<solve_mutual_operate>' : '<solve_operate>';
+    const close = mutual ? '</solve_mutual_operate>' : '</solve_operate>';
+    const end = text.indexOf(close, start + open.length);
+    if (end < 0) return out + text.slice(cursor);
+    out += text.slice(cursor, start) + onBlock(mutual, text.slice(start + open.length, end));
+    cursor = end + close.length;
+  }
+}
 export function stripBlocks(text: string): string {
   // Complete blocks only: an incomplete streaming block must not be treated as executable.
-  return text.replace(/<solve_(mutual_)?operate>[\s\S]*?<\/solve_\1operate>/gu, '').trimEnd();
+  return replaceBlocks(text, () => '').trimEnd();
 }
 
 /**
@@ -52,7 +68,7 @@ export function stripBlocks(text: string): string {
  * what the player did in the status bar (the `narrate` of each action), or nothing when the actions were silent.
  */
 export function promptText(text: string): string {
-  return text.replace(/<solve_(mutual_)?operate>([\s\S]*?)<\/solve_\1operate>/gu, (_all, mutual: string | undefined, body: string) => {
+  return replaceBlocks(text, (mutual, body) => {
     if (!mutual) return '';
     let notes: string[] = [];
     try {
@@ -61,4 +77,36 @@ export function promptText(text: string): string {
     } catch { notes = []; }
     return notes.length ? `\n\n（玩家在状态栏中：${notes.join('；')}）` : '';
   }).trimEnd();
+}
+
+/** Whether `text`'s operation blocks still match what `commit` archived (prose-only edits return true). */
+export function operationsMatchCommit(text: string, commit: Pick<Commit, 'actions'>): boolean {
+  let raw: { model?: string; mutual?: string };
+  try { raw = extractRawBlocks(text); } catch { return false; }
+  const modelAction = commit.actions.find(a => a.source === 'model');
+  const hasOps = (ops: unknown) => Array.isArray(ops) ? ops.length > 0 : Boolean(ops && typeof ops === 'object' && Object.keys(ops).length > 0);
+  if (raw.model) {
+    let ops: Batch;
+    try { ops = parseOperations(raw.model); } catch { return false; }
+    if (!modelAction || modelAction.kind !== 'operations' || canonical(ops) !== canonical(modelAction.operations)) return false;
+  } else if (modelAction && modelAction.kind === 'operations' && hasOps(modelAction.operations)) {
+    return false;
+  }
+  const userActions = commit.actions.filter(a => a.source === 'user');
+  if (raw.mutual) {
+    if (!userActions.length) return false;
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw.mutual); } catch { return false; }
+    if (!Array.isArray(parsed)) return false;
+    const isActionArray = parsed.every(v => v && typeof v === 'object' && ('kind' in v || 'actionId' in v));
+    if (isActionArray) {
+      if (canonical(parsed) !== canonical(userActions)) return false;
+    } else {
+      const legacyOps = userActions.filter((a): a is Extract<Action, { kind: 'operations' }> => a.kind === 'operations').map(a => a.operations);
+      if (canonical(parsed) !== canonical(legacyOps)) return false;
+    }
+  } else if (userActions.length > 0) {
+    return false;
+  }
+  return true;
 }

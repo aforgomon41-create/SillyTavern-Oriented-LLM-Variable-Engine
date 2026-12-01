@@ -323,18 +323,19 @@ function CollapseList({ item, focus }: { item: any; focus: Focus }) {
   const title = item.title ?? m.label(path);
   if (!all.length) return <div ref={box}><CreateForm path={path} /><K.Empty title={`还没有${title}`} /></div>;
 
-  // What a row shows; an entry the player doesn't know keeps its name to itself (the badges still say what kind of thing it is).
+  // What a row shows; an entry the player doesn't know keeps its name/alias/non-public metadata to itself.
   const head = (id: string, inRow = false) => {
     const veiled = m.spoiler([...path, id]) === 'spoiler';
-    const v = veiled ? { ...(value[id] ?? {}), name: '？？？', title: undefined, thumb: undefined, image: undefined } : value[id] ?? {};
+    const v = veiled ? { ...(value[id] ?? {}), name: '？？？', title: undefined, alias: undefined, thumb: undefined, image: undefined } : value[id] ?? {};
     const score = item.score ? resolve(m, item.score) : undefined;
     const s = score ? m.value([...path, id, ...score]) : undefined, sMeta = score ? m.meta([...path, id, ...score]) : undefined;
+    const showScore = typeof s === 'number' && !veiled && (!score || m.spoiler([...path, id, ...score]) === 'public');
     return {
       name: <span {...solve('entity-head')}><span {...part('avatar')} aria-hidden="true"><Mono name={v.name ?? v.title ?? id} src={thumbOf(v)} /></span><span {...part('name')}>{v.name ?? v.title ?? id}{v.alias ? <small>「{v.alias}」</small> : null}</span></span>,
       meta: <span {...solve('entity-meta')}>
         {present.has(id) ? <K.Badge tone="success">在场</K.Badge> : null}
-        {(item.badges ?? []).filter((b: string) => !(inRow && groups.length && b === item.group)).map((b: string) => v[b] ? <K.Badge key={b} tone="neutral">{String(v[b])}</K.Badge> : null)}
-        {typeof s === 'number' ? <span {...part('score')} data-sign={s > 0 ? 'positive' : s < 0 ? 'negative' : 'zero'} title={`${item.scoreLabel ?? sMeta?.desc ?? ''}`}>{item.scoreLabel ?? ''} {s > 0 ? '+' : ''}{s}</span> : null}
+        {(item.badges ?? []).filter((b: string) => !(inRow && groups.length && b === item.group) && m.spoiler([...path, id, b]) === 'public').map((b: string) => v[b] ? <K.Badge key={b} tone="neutral">{String(v[b])}</K.Badge> : null)}
+        {showScore ? <span {...part('score')} data-sign={s > 0 ? 'positive' : s < 0 ? 'negative' : 'zero'} title={`${item.scoreLabel ?? sMeta?.desc ?? ''}`}>{item.scoreLabel ?? ''} {s > 0 ? '+' : ''}{s}</span> : null}
       </span>,
     };
   };
@@ -493,22 +494,27 @@ function RelationGraph({ item }: { item: any }) {
   const [sel, setSel] = React.useState<string | undefined>();
   const present = new Set<string>(item.present ? m.value(rel(item.present)) ?? [] : []);
   const sizeMeta = item.size ? m.meta([...path, '*', item.size]) : undefined;
-  const nodes: GraphNode[] = Object.keys(value).map(id => {
-    const tier = sizeMeta?.values ? sizeMeta.values.indexOf(value[id]?.[item.size]) : -1;
+  const visibleIds = Object.keys(value).filter(id => !m.dormant([...path, id]) && m.spoiler([...path, id]) !== 'hidden');
+  const nodes: GraphNode[] = visibleIds.map(id => {
+    const veiled = m.spoiler([...path, id]) === 'spoiler';
+    const tier = !veiled && sizeMeta?.values ? sizeMeta.values.indexOf(value[id]?.[item.size]) : -1;
     const r = id === m.userId ? 24 : tier >= 0 ? Math.round(22 - tier * 2.5) : 18;
-    return { id, label: value[id]?.name ?? id, r, mark: [...(value[id]?.name ?? id)][0], ...(thumbOf(value[id]) ? { image: thumbOf(value[id])! } : {}), kind: id === m.userId ? 'user' : present.has(id) ? 'present' : 'entity' };
+    const label = veiled ? '？？？' : (value[id]?.name ?? id);
+    const img = veiled ? undefined : thumbOf(value[id]);
+    return { id, label, r, mark: veiled ? '？' : [...label][0], ...(img ? { image: img } : {}), kind: id === m.userId ? 'user' : present.has(id) ? 'present' : 'entity' };
   });
   const pairs = new Map<string, { a: string; b: string; weights: number[]; labels: string[]; tones: string[] }>();
-  for (const a of Object.keys(value)) for (const [b, r] of Object.entries(value[a]?.[item.edges] ?? {}) as [string, any][]) {
-    if (!value[b]) continue;
+  const shownSet = new Set(visibleIds);
+  for (const a of visibleIds) for (const [b, r] of Object.entries(value[a]?.[item.edges] ?? {}) as [string, any][]) {
+    if (!shownSet.has(b) || m.spoiler([...path, a, item.edges, b]) === 'hidden') continue;
     const key = a < b ? `${a}|${b}` : `${b}|${a}`;
     const p = pairs.get(key) ?? { a, b, weights: [], labels: [], tones: [] };
-    if (item.weight && typeof r?.[item.weight] === 'number') p.weights.push(r[item.weight]);
+    if (item.weight && typeof r?.[item.weight] === 'number' && m.spoiler([...path, a, item.edges, b, item.weight]) === 'public') p.weights.push(r[item.weight]);
     // Labels behind a spoiler (how one privately sees the other) stay off the graph.
     const lab = item.label && m.spoiler([...path, a, item.edges, b, item.label]) === 'public' ? r?.[item.label] : undefined;
     const text = Array.isArray(lab) ? lab[0] : lab;
     if (typeof text === 'string' && text && !p.labels.includes(text)) p.labels.push(text);
-    if (item.tone && typeof r?.[item.tone] === 'string') p.tones.push(r[item.tone]);
+    if (item.tone && typeof r?.[item.tone] === 'string' && m.spoiler([...path, a, item.edges, b, item.tone]) === 'public') p.tones.push(r[item.tone]);
     pairs.set(key, p);
   }
   const edges: GraphEdge[] = [...pairs.values()].map(p => {
@@ -520,7 +526,8 @@ function RelationGraph({ item }: { item: any }) {
     return { a: p.a, b: p.b, kind: 'relation', tone, label: p.labels.slice(0, 2).join(' / ') || p.tones[0],
       width: 1 + intensity * 5, opacity: 0.4 + intensity * 0.6, length: 220 - intensity * 90, strength: 0.25 + intensity * 0.7 };
   });
-  const s = sel ? value[sel] : undefined;
+  const s = sel && shownSet.has(sel) ? value[sel] : undefined;
+  const sVeiled = sel ? m.spoiler([...path, sel]) === 'spoiler' : false;
   return (
     <K.CollapseCard title={item.title ?? '关系图'} meta={`${nodes.length} · ${edges.length}`} defaultOpen={!!item.open}>
       {nodes.length < 2 ? <span {...solve('none')}>暂无可显示的关系</span> : (
@@ -532,8 +539,8 @@ function RelationGraph({ item }: { item: any }) {
           </div>
           {s ? (
             <div {...part('selected')}>
-              <b>{s.name ?? sel}</b>
-              {(item.badges ?? []).map((b: string) => s[b] ? <K.Badge key={b} tone="neutral">{String(s[b])}</K.Badge> : null)}
+              <b>{sVeiled ? '？？？' : (s.name ?? sel)}</b>
+              {(item.badges ?? []).filter((b: string) => m.spoiler([...path, sel!, b]) === 'public').map((b: string) => s[b] ? <K.Badge key={b} tone="neutral">{String(s[b])}</K.Badge> : null)}
               <K.Button size="sm" variant="ghost" onClick={() => go([...path, sel!])}>{sel === m.userId ? '查看角色' : '查看卡片'}</K.Button>
             </div>
           ) : null}

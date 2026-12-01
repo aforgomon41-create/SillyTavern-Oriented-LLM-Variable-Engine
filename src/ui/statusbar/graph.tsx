@@ -6,8 +6,9 @@
  */
 import * as React from 'react';
 import { useKit } from '../kit.js';
+import { isSafeHttpOrMediaUrl } from '../../features.js';
 import { bounds, forceLayout, nodeBox, type Point } from './force.js';
-import { parseCrop, part, solve } from './widgets.js';
+import { parseCrop, part, solve, uncropped } from './widgets.js';
 
 export type Tone = 'positive' | 'negative' | 'neutral' | 'info';
 /** `hidden`: takes part in the layout (e.g. a region pulling its places together) but is not drawn. */
@@ -84,12 +85,14 @@ export function GraphView({ nodes, edges, groups = [], selected, onSelect, label
     const w = Math.min(box.w * 3, Math.max(box.w / 5, v.w * factor)), f = w / v.w, h = v.h * f;
     return { minX: cx - (cx - v.minX) * f, minY: cy - (cy - v.minY) * f, w, h };
   }); };
+  const wheelRef = React.useRef<(e: WheelEvent) => void>(() => undefined);
+  wheelRef.current = (e: WheelEvent) => { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15, toWorld(e.clientX, e.clientY)); };
   React.useEffect(() => {
     const el = svgRef.current; if (!el) return undefined;
-    const onWheel = (e: WheelEvent) => { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15, toWorld(e.clientX, e.clientY)); };
+    const onWheel = (e: WheelEvent) => wheelRef.current(e);
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  });
+  }, []);
 
   // pointers: background drag pans, node drag moves the node, two fingers pinch
   const pointers = React.useRef(new Map<number, Point>());
@@ -199,14 +202,14 @@ export function GraphView({ nodes, edges, groups = [], selected, onSelect, label
                 onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect?.(n.id === selected ? undefined : n.id); } }}>
                 {n.current ? <circle {...part('halo')} r={r + 12} /> : null}
                 <circle {...part('dot')} r={r} />
-                {n.image && !broken.has(n.id) ? <>
+                {n.image && isSafeHttpOrMediaUrl(uncropped(n.image), 'image') && !broken.has(n.id) ? <>
                   <clipPath id={`${uid}-c-${n.id}`}><circle r={r - 1.5} /></clipPath>
                   {(() => {
                     // A `#xywh=percent:` crop maps the crop box onto the node's circle; otherwise cover the circle.
                     const c = parseCrop(n.image), d = r * 2;
                     const geo = c ? { href: c.url, x: -r - c.x / c.w * d, y: -r - c.y / c.h * d, width: d * 100 / c.w, height: d * 100 / c.h, preserveAspectRatio: 'none' }
                       : { href: n.image, x: -r, y: -r, width: d, height: d, preserveAspectRatio: n.kind === 'place' ? 'xMidYMid slice' : 'xMidYMin slice' };
-                    return <image {...part('photo')} {...geo} clipPath={`url(#${uid}-c-${n.id})`} onError={() => setBroken(b => new Set(b).add(n.id))} />;
+                    return <image {...part('photo')} {...geo} {...({ referrerPolicy: 'no-referrer' } as Record<string, string>)} clipPath={`url(#${uid}-c-${n.id})`} onError={() => setBroken(b => new Set(b).add(n.id))} />;
                   })()}
                 </> : n.mark ? <g transform={`scale(${Math.min(ts, r / 12)})`}><text {...part('mark')} y={5}>{n.mark}</text></g> : null}
                 <g transform={`translate(0 ${r + 4}) scale(${ts})`}><text {...part('name')} y={15}>{n.label}</text></g>

@@ -59,6 +59,7 @@ export class SolveCore {
         for (const parent of parents) {
           if (Object.hasOwn(parent.value, leaf)) continue;
           const path = [...parent.parts, leaf];
+          if (dormant(def, next, path)) continue;
           const value = await parseInput(def, next, path, undefined, true, feedback);
           if (value === undefined) {
             // Optional fields may stay absent.
@@ -114,22 +115,34 @@ class Runner {
         // Normalize entity upgrades before assigning phase, not during execution.
         for (const s of plan) {
           if (s.op === '$set' && !s.path.startsWith('@')) {
-            const p = s.path.split('.');
-            const key = p.pop()!;
-            if (g.container(p) && at(this.state.data, [...p, key.replace(/^@/u, '')], false) === undefined) s.op = '$createEntity';
+            if (s.path.startsWith('/')) {
+              try {
+                const resolved = g.resolve(s.path, this.aliases);
+                const parent = resolved.slice(0, -1);
+                if (resolved.length && g.container(parent) && at(this.state.data, resolved, false) === undefined) s.op = '$createEntity';
+              } catch { /* report at execution */ }
+            } else {
+              const p = s.path.split('.');
+              const key = p.pop()!;
+              if (g.container(p) && at(this.state.data, [...p, key.replace(/^@/u, '')], false) === undefined) s.op = '$createEntity';
+            }
           }
           if (s.op === '$unset') {
             try { if (g.entityAt(g.resolve(s.path, this.aliases))) s.op = '$deleteEntity'; } catch { /* report at execution */ }
           }
         }
-        plan.sort((a, b) => OPERATORS.indexOf(a.op as any) - OPERATORS.indexOf(b.op as any));
-        // Parent/child writes by one $set object have no implicit ordering contract.
+        const setDepth = (s: Statement): number => {
+          if (s.op !== '$set') return 0;
+          try { return g.resolve(s.path, this.aliases).length; } catch { return s.path.split('.').length; }
+        };
+        plan.sort((a, b) => OPERATORS.indexOf(a.op as any) - OPERATORS.indexOf(b.op as any) || setDepth(a) - setDepth(b));
+        // Duplicate writes to the exact same path conflict; parent/child $set paths run shallow-to-deep.
         const sets = plan.filter(s => s.op === '$set');
         const conflicts = new Set<Statement>();
         for (let i = 0; i < sets.length; i++) for (let j = i + 1; j < sets.length; j++) {
           let a: string, b: string;
           try { a = pointer(g.resolve(sets[i]!.path)); b = pointer(g.resolve(sets[j]!.path)); } catch { continue; }
-          if (a === b || a.startsWith(b + '/') || b.startsWith(a + '/')) { conflicts.add(sets[i]!); conflicts.add(sets[j]!); }
+          if (a === b) { conflicts.add(sets[i]!); conflicts.add(sets[j]!); }
         }
         // Entities created by one object may reference each other (a district and the house inside it).
         const creates = plan.filter(s => s.op === '$createEntity' && !conflicts.has(s));
@@ -210,7 +223,7 @@ class Runner {
         await validateStored(this.def, next, this.context, strict); this.graph(next);
       } catch (error) {
         const where = error instanceof SolveError ? error.path : undefined;
-        const culprit = where ? owned.find(([p]) => where === p || where.startsWith(p + '/'))?.[1] : undefined;
+        const culprit = where ? [...owned].sort((a, b) => b[0].length - a[0].length).find(([p]) => where === p || where.startsWith(p + '/'))?.[1] : undefined;
         if (!culprit) return undefined;
         errors.set(culprit, error); continue;
       }
@@ -273,20 +286,34 @@ class Runner {
   private async statement(s: Statement, state: LogicalState, strict: boolean, notes: Feedback[], aliases: Record<string, string>): Promise<string[] | void> {
     const graph = this.graph(state);
     if (s.op === '$createEntity') {
-      const marker = s.path.lastIndexOf('.@');
-      const raw = s.path.split('.');
-      const requested = marker >= 0 ? s.path.slice(marker + 2) : raw.pop()!;
-      const parent = graph.resolve(marker >= 0 ? s.path.slice(0, marker) : raw.join('.'), aliases);
+      let parent: string[], requested: string;
+      if (s.path.startsWith('/')) {
+        const resolved = graph.resolve(s.path, aliases);
+        if (!resolved.length) fail('INVALID_PATH', '创建目标路径不能为空', s.path);
+        requested = resolved.pop()!;
+        parent = resolved;
+      } else {
+        const marker = s.path.lastIndexOf('.@');
+        const raw = s.path.split('.');
+        requested = marker >= 0 ? s.path.slice(marker + 2) : raw.pop()!;
+        parent = graph.resolve(marker >= 0 ? s.path.slice(0, marker) : raw.join('.'), aliases);
+      }
       this.writable(state, [...parent, requested]);
       const spec = graph.container(parent);
       if (!spec) fail('NOT_ENTITY_CONTAINER', '创建目标必须是实体容器');
       let entityId = requested.replace(/\./g, '_'); safeKey(entityId);
       if (!entityId || entityId.includes('@')) fail('INVALID_ENTITY_ID', '非法实体 ID');
       if (entityId !== requested && graph.entities.has(entityId)) fail('KEY_COLLISION', '实体ID净化后与已有ID冲突');
-      const prefab = this.def.prefabs?.[entityId];
+      const prefabs = this.def.prefabs ?? {};
+      const prefab = Object.hasOwn(prefabs, entityId) ? prefabs[entityId] : undefined;
       if (prefab && state.engineState.prefabLifecycle[entityId] !== 'dormant') fail('PREFAB_LIFECYCLE', '预制对象不能重复唤醒或复活');
       const baseId = entityId;
-      for (let n = 2; graph.entities.has(entityId); n++) entityId = `${baseId}_${n}`;
+      if (graph.entities.has(entityId)) {
+        for (let n = 2; ; n++) {
+          const candidate = `${baseId}_${n}`;
+          if (!graph.entities.has(candidate) && !Object.hasOwn(prefabs, candidate)) { entityId = candidate; break; }
+        }
+      }
       if (entityId !== requested) notes.push({ level: 'L1', code: 'ID_RENAMED', message: `${requested} → ${entityId}` });
       aliases[requested] = entityId;
       const input = Object.fromEntries(entries(s.value));
@@ -294,7 +321,8 @@ class Runner {
       delete input.$from;
       // A template, or a prefab used as a base: either way the result is a new, independent entity.
       const fromId = from === undefined ? undefined : String(from).replace(/^@/u, '');
-      const template = fromId === undefined ? undefined : this.def.templates?.[fromId] ?? this.def.prefabs?.[fromId];
+      const templates = this.def.templates ?? {};
+      const template = fromId === undefined ? undefined : Object.hasOwn(templates, fromId) ? templates[fromId] : Object.hasOwn(prefabs, fromId) ? prefabs[fromId] : undefined;
       if (from !== undefined && !template) fail('TEMPLATE_NOT_FOUND', '模板不存在');
       if ((template && template.type !== spec.type) || (prefab && prefab.type !== spec.type)) fail('ENTITY_TYPE', '模板或预制类型与目标不匹配');
       const value = merge(template?.data ?? prefab?.data ?? {}, input);
@@ -305,8 +333,9 @@ class Runner {
       if (prefab) state.engineState.prefabLifecycle[entityId] = 'active';
       return parts;
     }
-    if (s.op === '$move' && s.path.startsWith('@') && !graph.entities.has(s.path.slice(1)) && this.def.prefabs?.[s.path.slice(1)]) {
-      await this.statement({ op: '$createEntity', path: `${String(s.value)}.${s.path}`, value: {} }, state, strict, notes, aliases);
+    if (s.op === '$move' && s.path.startsWith('@') && !graph.entities.has(s.path.slice(1)) && Object.hasOwn(this.def.prefabs ?? {}, s.path.slice(1))) {
+      if (typeof s.value !== 'string') fail('INVALID_TARGET', '目标路径必须为字符串');
+      await this.statement({ op: '$createEntity', path: `${s.value}.${s.path}`, value: {} }, state, strict, notes, aliases);
       return;
     }
     const parts = graph.resolve(s.path, aliases);
@@ -335,20 +364,27 @@ class Runner {
           write(state.data, [...aParent, right.id], other); write(state.data, [...bParent, left.id], source);
           return;
         }
-        // Values are already canonical output; do not apply input transforms a second time.
-        write(state.data, parts, other); write(state.data, target, source);
+        // Values are already canonical output; enforce delta limits on direct numeric swaps.
+        const nextLeft = typeof other === 'number' && typeof source === 'number' ? limitDelta(this.def, state, parts, source, other, true, notes) : other;
+        const nextRight = typeof source === 'number' && typeof other === 'number' ? limitDelta(this.def, state, target, other, source, true, notes) : source;
+        write(state.data, parts, nextLeft); write(state.data, target, nextRight);
       } else {
         const entity = graph.entityAt(parts);
+        if (entity && !graph.container(parts.slice(0, -1))) fail('SINGLETON_MOVE', '固定单例身份不能直接搬移');
         const destination = entity ? [...target, entity.id] : target;
         if (entity && graph.container(target)?.type !== entity.type) fail('ENTITY_TYPE', '目标容器不接受此实体类型');
-        if (at(state.data, destination, false) !== undefined) fail('TARGET_OCCUPIED', '移动不覆盖已有位置');
+        const existingDest = at(state.data, destination, false);
+        if (existingDest !== undefined) fail('TARGET_OCCUPIED', '移动不覆盖已有位置');
         at(state.data, destination.slice(0, -1));
-        write(state.data, parts, null, true); write(state.data, destination, source);
+        const moved = !entity && typeof source === 'number' ? limitDelta(this.def, state, destination, 0, source, true, notes) : source;
+        write(state.data, parts, null, true); write(state.data, destination, moved);
       }
       return;
     }
     if (s.op === '$unset') {
       at(state.data, parts);
+      const self = graph.entityAt(parts);
+      if (self) { graph.delete(self.id); return; }
       const nested = [...graph.entities.values()].filter(e => e.pointer.startsWith(pointer(parts) + '/'));
       const roots = nested.filter(e => !nested.some(parent => e !== parent && e.pointer.startsWith(parent.pointer + '/')));
       graph.deleteMany(roots.map(root => root.id));
@@ -364,7 +400,7 @@ class Runner {
       return;
     }
     if (s.op === '$transfer') {
-      const source = number(old), destinations = entries(s.value), changes: [string[], number][] = [];
+      const source = number(old), destinations = entries(s.value), changes: [string[], number, number][] = [];
       let total = 0;
       const seen = new Set<string>();
       for (const [path, raw] of destinations) {
@@ -377,12 +413,15 @@ class Runner {
         total += amount;
         // A missing destination starts at 0 (paying someone who holds none of that coin yet); the schema still checks the path.
         const current = at(state.data, destination, false);
-        changes.push([destination, (current === undefined ? 0 : number(current)) + amount]);
+        const curNum = current === undefined ? 0 : number(current);
+        changes.push([destination, curNum, curNum + amount]);
       }
       if (!Number.isFinite(total)) fail('INVALID_NUMBER', '转移总额溢出');
-      changes.unshift([parts, source - total]);
-      for (const [p, value] of changes) {
-        const amount = clamp(this.def, p, value, true, notes);
+      changes.unshift([parts, source, source - total]);
+      for (const [p, curVal, nextRaw] of changes) {
+        const clean = Math.abs(nextRaw) < 1e-12 && numericRule(this.def, p)?.min === 0 ? 0 : nextRaw;
+        const limited = limitDelta(this.def, state, p, curVal, clean, true, notes);
+        const amount = clamp(this.def, p, limited, true, notes);
         const k = p.findIndex((_, i) => at(state.data, p.slice(0, i + 1), false) === undefined);
         if (k < 0 || k === p.length - 1) { write(state.data, p, amount); continue; }
         // The destination's container is missing: build it through the schema so its other fields get their defaults.
@@ -393,14 +432,19 @@ class Runner {
     }
     if (!Array.isArray(old)) fail('NOT_ARRAY', '目标必须为数组');
     const value = this.value(s.value, state, graph);
+    const isRef = this.def.refs?.some(r => r.kind === 'array' && matches(r.path, parts));
     if (s.op === '$push') {
-      const isRef = this.def.refs?.some(r => r.kind === 'array' && matches(r.path, parts));
       if (!isRef || !old.some(v => String(v).replace(/^@/u, '') === String(value).replace(/^@/u, ''))) {
         const schema = unwrap(schemaAt(this.def.schema, parts))?._zod?.def?.element;
         if (!schema) fail('NOT_ARRAY', '目标 Schema 不是数组');
         const index = [...parts, String(old.length)];
         const parsed = await parseInput(this.def, state, index, stampValue(this.def, state, index, value), strict, notes); assertJson(parsed); old.push(parsed);
       }
-    } else if (s.op === '$pull') write(state.data, parts, old.filter(v => canonical(v) !== canonical(value)));
+    } else if (s.op === '$pull') {
+      const next = isRef && typeof value === 'string'
+        ? old.filter(v => !(typeof v === 'string' && v.replace(/^@/u, '') === value.replace(/^@/u, '')))
+        : old.filter(v => canonical(v) !== canonical(value));
+      write(state.data, parts, next);
+    }
   }
 }

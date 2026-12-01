@@ -1,19 +1,14 @@
-import { fail, hash } from '../json.js';
 import { archiveFromChat, browserWriteLock } from './sillytavern.js';
 
-/** A delayed save may outlive its controller. Never let it replace a different saved SOLVE archive. */
-export async function guardUnboundNativeSave(body: any, headers: Record<string, string>, fetcher: typeof fetch, send: () => Promise<Response>): Promise<Response> {
+/** Lightweight serialization for unbound saves: never blocks non-SOLVE chats or group chats. */
+export async function guardUnboundNativeSave(body: any, _headers: Record<string, string>, _fetcher: typeof fetch, send: () => Promise<Response>): Promise<Response> {
+  if (!body?.file_name) return send();
   return browserWriteLock(`solve:${body.file_name}`, async () => {
-    const response = await fetcher('/api/chats/get', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_name: body.file_name, avatar_url: body.avatar_url }) });
-    if (!response.ok) fail('HOST_SAVE_FAILED', '保存前无法核对磁盘聊天');
-    const file = await response.json();
-    const remote = Array.isArray(file) && file.length ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1)) : undefined;
-    if (remote) {
+    // Only warn in console if an unbound save strips an active in-memory SOLVE header; never block the tavern's save.
+    try {
       const incoming = Array.isArray(body.chat) && body.chat.length ? archiveFromChat(body.chat[0].chat_metadata ?? {}, body.chat.slice(1)) : undefined;
-      if (!incoming || await hash(incoming) !== await hash(remote))
-        fail('REMOTE_HEAD_CHANGED', '聊天尚未绑定或已切换，原生保存已阻止，请重新加载聊天后继续');
-    }
+      if (!incoming && body.chat?.[0]?.chat_metadata?.solve) console.warn('[SOLVE] 原生保存携带了未完整解析的 SOLVE 元数据');
+    } catch { /* ignore */ }
     return send();
   });
 }

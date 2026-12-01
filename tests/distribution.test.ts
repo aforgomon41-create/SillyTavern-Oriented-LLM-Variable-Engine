@@ -65,8 +65,13 @@ test('脚本载体独立运行和清理，不遗留监听器；已停用脚本�
   await next.dispose();
 });
 
-test('版本不匹配和旧入口覆盖均明确拒绝', () => {
-  assert.throws(() => installRuntime({ scope: { __SOLVE_RUNTIME_V1__: { api: { version: VERSION + '-old' } } } }), /版本冲突/u);
+test('多版本共存按高版本接管或复用，无握手旧入口仍明确拒绝', () => {
+  const oldScope: any = { __SOLVE_RUNTIME_V1__: { api: { version: '0.1.0-old' } } };
+  const taken = installRuntime({ scope: oldScope });
+  assert.equal(taken.version, VERSION);
+  const newerScope: any = { __SOLVE_RUNTIME_V1__: { api: { version: '99.0.0' } }, SOLVE: { version: '99.0.0' } };
+  const reused = installRuntime({ scope: newerScope });
+  assert.equal(reused.version, '99.0.0');
   assert.throws(() => installRuntime({ scope: { SOLVE: {} } }), /未参与握手/u);
 });
 

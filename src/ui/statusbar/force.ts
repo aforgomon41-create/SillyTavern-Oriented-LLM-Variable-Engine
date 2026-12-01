@@ -135,11 +135,13 @@ export function forceLayout(nodes: ForceNode[], edges: ForceEdge[], iterations =
   // ── untangle what is left: move one node, or swap two, when that removes crossings ──
   const neighbours: number[][] = nodes.map(() => []);
   for (const l of drawn) { neighbours[l.a]!.push(l.b); neighbours[l.b]!.push(l.a); }
-  for (let round = 0; round < 8 && count; round++) {
+  let checks = 0;
+  const MAX_CHECKS = 2000;
+  for (let round = 0; round < 8 && count && checks < MAX_CHECKS; round++) {
     const bx = x.slice(), by = y.slice(), before = count;
     const tangled = [...new Set(crossing(x, y).flatMap(([i, j]) => [drawn[i]!.a, drawn[i]!.b, drawn[j]!.a, drawn[j]!.b]))].sort((a, b) => (nodes[a]!.id < nodes[b]!.id ? -1 : 1));
     for (const v of tangled) {
-      if (!count) break;
+      if (!count || checks >= MAX_CHECKS) break;
       const ox = x[v]!, oy = y[v]!;
       let best = count, move: { x: number; y: number; swap?: number } | undefined;
       const near = neighbours[v]!;
@@ -148,14 +150,16 @@ export function forceLayout(nodes: ForceNode[], edges: ForceEdge[], iterations =
         const mx = near.reduce((s, k) => s + x[k]!, 0) / near.length, my = near.reduce((s, k) => s + y[k]!, 0) / near.length;
         for (const t of [1, 0.5]) {
           x[v] = ox + (mx - ox) * t + 1; y[v] = oy + (my - oy) * t + 1;
+          checks++;
           const c = crossing(x, y).length;
           if (c < best) { best = c; move = { x: x[v]!, y: y[v]! }; }
         }
         x[v] = ox; y[v] = oy;
       }
-      for (let u = 0; u < n; u++) {
+      for (let u = 0; u < n && checks < MAX_CHECKS; u++) {
         if (u === v || (nodes[u]!.group ?? '') !== (nodes[v]!.group ?? '') || members[u]!.length || members[v]!.length) continue;
         x[v] = x[u]!; y[v] = y[u]!; x[u] = ox; y[u] = oy;
+        checks++;
         const c = crossing(x, y).length;
         if (c < best) { best = c; move = { x: x[v]!, y: y[v]!, swap: u }; }
         x[u] = x[v]!; y[u] = y[v]!; x[v] = ox; y[v] = oy;

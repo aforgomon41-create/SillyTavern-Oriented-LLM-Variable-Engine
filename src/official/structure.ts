@@ -329,7 +329,7 @@ export const officialStructure: StructureDescription = {
     nsfw: { label: 'NSFW', enabled: false },
     map: { label: '地图', guide: '地图：新发现的地点建实体并设 discovered: true；移动时更新 meta.location。换到另一个世界或副本时，为它建一个顶层区域，里面的地点都归到它下面，不要和原来的世界相连。' },
     lore: { label: '设定', guide: '设定：新剧情与已有设定矛盾时修改原条目，不要另建一条。' },
-    buildings: { label: '建筑', enabled: false, guide: '建筑：物品存进建筑时用 $transfer 从持有者的 count 转到 items.<物品ID>.stored.<建筑ID>，取出反过来。' },
+    buildings: { label: '建筑', enabled: false, guide: '建筑：物品存进建筑时用 $transfer 从持有者的 count 转到 @<角色ID>.items.<物品ID>.stored.<建筑ID>，取出反过来。' },
     factions: { label: '势力', enabled: false },
   },
   groups: { attributes: { label: '属性体系' }, scales: { label: '量表与熟练度' } },

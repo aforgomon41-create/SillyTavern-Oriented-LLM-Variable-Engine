@@ -11,6 +11,7 @@ import { CSS } from '@dnd-kit/utilities';
 import { useKit } from '../kit.js';
 import { useWide } from '../statusbar/widgets.js';
 import { Json } from '../debug/shared.js';
+import { assertJson } from '../../json.js';
 import type { FieldNode, FieldType, SpoilerLevel, StructureDescription, StructureModule } from '../../structure.js';
 import type { LogicalState } from '../../types.js';
 import {
@@ -105,7 +106,7 @@ export function StructureBuilder({ host, onClose, defaultPage = 'fields' }: { ho
   };
   const onFile = async (file?: File) => {
     if (!file) return; setImporting(true);
-    try { const json = JSON.parse(await file.text()); if (!json?.fields || !json.id) throw new Error('不是 SOLVE 结构描述（缺少 id 或 fields）'); setH(cur => commit(cur, json)); setNotice({ text: `已导入「${json.label ?? json.id}」` }); }
+    try { const raw = JSON.parse(await file.text()); assertJson(raw); const json = raw as Record<string, any>; if (!json?.fields || !json.id) throw new Error('不是 SOLVE 结构描述（缺少 id 或 fields）'); setH(cur => commit(cur, json as StructureDescription)); setNotice({ text: `已导入「${json.label ?? json.id}」` }); }
     catch (e: any) { setNotice({ text: '导入失败：' + (e?.message ?? e), tone: 'error' }); } finally { setImporting(false); }
   };
   const body = (id: Page) => (

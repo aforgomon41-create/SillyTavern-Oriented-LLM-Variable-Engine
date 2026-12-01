@@ -8,6 +8,7 @@ import { readFloor, readGeneses, storeGeneses } from './storage.js';
 import { readToken } from './storage-tokens.js';
 import { compactPointers, expandPointers } from './storage-pointers.js';
 import { engineRequest } from './fetch-origin.js';
+import { operationsMatchCommit } from '../parser.js';
 import { assertDefinitionSnapshotUnchanged } from '../definition-snapshot.js';
 import type { CompactStorage } from './storage.js';
 
@@ -134,14 +135,17 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
   return archive;
 }
 /** Why writing `next` would lose something in `disk` (a record it lacks or holds differently, another opening or structure); undefined when nothing is lost. */
-function covers(next: Archive | undefined, disk: Archive | undefined, ours: ReadonlySet<string> = new Set()): string | undefined {
+function covers(next: Archive | undefined, disk: Archive | undefined, ours: ReadonlySet<string> = new Set(), changedHeads?: ReadonlySet<string>): string | undefined {
   if (!disk) return undefined;
   if (!next || next.sessionId !== disk.sessionId || next.definitionHash !== disk.definitionHash
+    || canonical(next.authoring ?? null) !== canonical(disk.authoring ?? null)
     || Object.entries(disk.geneses).some(([gid, g]) => canonical(next.geneses[gid] ?? null) !== canonical(g))) return '聊天的开局或结构不同';
   // A record this page itself wrote in an earlier, half-finished attempt is superseded, not someone else's.
   const foreign = Object.entries(disk.commits).filter(([cid, c]) => canonical(next.commits[cid] ?? null) !== canonical(c)
     && !(ours.has(cid) && !next.commits[cid])).length;
-  return foreign ? `有 ${foreign} 条变量记录这里没有` : undefined;
+  if (foreign) return `有 ${foreign} 条变量记录这里没有`;
+  const headMismatch = Object.entries(disk.heads).filter(([k, headId]) => !changedHeads?.has(k) && Boolean(next.commits[headId]) && next.heads[k] !== headId).length;
+  return headMismatch ? `有 ${headMismatch} 个分支头已在别处切换` : undefined;
 }
 export class SillyTavern119Adapter implements ArchiveAdapter {
   private generation = id('generation');
@@ -162,11 +166,16 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     return ctx;
   }
   async verifyVersion(): Promise<string> {
-    const response = await this.fetcher('/version');
-    if (!response.ok) fail('VERSION_UNAVAILABLE', '无法确认酒馆版本');
-    const version = (await response.json()).pkgVersion;
-    if (!/^1\.19\./u.test(String(version))) fail('HOST_VERSION', `需要SillyTavern 1.19，实际为${version}`);
-    return version;
+    try {
+      const response = await this.fetcher('/version');
+      if (!response.ok) return 'unknown';
+      const version = String((await response.json())?.pkgVersion ?? 'unknown');
+      const m = /^(\d+)\.(\d+)/u.exec(version);
+      if (m && (Number(m[1]) < 1 || (Number(m[1]) === 1 && Number(m[2]) < 18))) {
+        this.onNotice?.('HOST_VERSION_WARN', `当前 SillyTavern 版本为 ${version}，建议使用 1.18+（将以兼容模式继续运行）`);
+      }
+      return version;
+    } catch { return 'unknown'; }
   }
   invalidate(): void { this.generation = id('generation'); }
   binding(index = this.ctx().chat.length - 1): Binding {
@@ -175,7 +184,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (message.is_user || message.is_system) fail('NOT_ASSISTANT_MESSAGE', 'SOLVE 操作只能绑定角色回复，不能写入用户或系统消息');
     const extra = message.extra ??= {};
     let saved = extra.solve as SwipeArchive | undefined;
-    let messageId = saved?.messageId;
+    let messageId = saved?.messageId ?? message.swipe_info?.find(s => s?.extra?.solve?.messageId)?.extra?.solve?.messageId;
     if (!messageId || ctx.chat.slice(0, index).some(m => m.extra?.solve?.messageId === messageId)) messageId = id('message');
     const nativeIndex = message.swipe_id ?? 0;
     const info = message.swipe_info?.[nativeIndex];
@@ -221,34 +230,46 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (this.nativeBaseline === undefined) this.nativeBaseline = this.baseline;
     return archive;
   }
-  /** Native edits/deletions use the same lock and disk baseline as SOLVE commits. */
-  async guardNativeSave(body: any, send: () => Promise<Response>): Promise<Response> {
+  /** Native edits/deletions use the same lock and lightweight alignment as SOLVE commits. */
+  async guardNativeSave(body: any, send: () => Promise<Response>, isBound: () => boolean = () => true): Promise<Response> {
     return this.lock(`solve:${body.file_name}`, async () => {
+      if (!isBound()) return send();
       const address = this.address();
-      if (body.file_name !== address.file_name || body.avatar_url !== address.avatar_url) fail('STALE_BINDING', '原生保存的聊天已切换');
-      if (!Array.isArray(body.chat) || !body.chat.length) fail('ARCHIVE_INVALID', '原生保存缺少聊天数据');
+      if (body.file_name !== address.file_name || body.avatar_url !== address.avatar_url) return send();
+      if (!Array.isArray(body.chat) || !body.chat.length) return send();
       const incoming = archiveFromChat(body.chat[0].chat_metadata ?? {}, body.chat.slice(1));
       const incomingHash = incoming ? await hash(incoming) : null;
-      const remote = await this.readFile();
-      const archive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[]) : undefined;
-      const remoteHash = archive ? await hash(archive) : null;
-      if (this.nativeBaseline === undefined) fail('REMOTE_HEAD_CHANGED', '聊天还没有载入 SOLVE 历史，原生保存已阻止，请重新加载聊天');
-      if (remoteHash !== this.nativeBaseline && incomingHash !== remoteHash) {
-        // Same rule as SOLVE saves: fine when every record on disk is also in what the tavern is saving.
-        const conflict = covers(incoming, archive);
-        if (conflict) fail('REMOTE_HEAD_CHANGED', `磁盘上的 SOLVE 历史已被别处更新（${conflict}），酒馆的这次保存已阻止，以免覆盖它们。可能是另一个标签页或设备开着同一个聊天；关掉其他的，刷新页面后继续`);
-        this.onNotice?.('REMOTE_REBASED', '磁盘上的 SOLVE 历史和上次记下的不同，但其中每条记录酒馆这次保存的内容里都有，照常保存');
+      let archive: Archive | undefined, remoteHash: string | null = null;
+      try {
+        const remote = await this.readFile();
+        archive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[]) : undefined;
+        remoteHash = archive ? await hash(archive) : null;
+      } catch {
+        // Lightweight mode: if pre-save disk check hits transient HTTP error, let the tavern save proceed.
+        return send();
       }
-      if (remoteHash !== null && incomingHash === null) fail('ARCHIVE_INVALID', '原生保存缺少SOLVE历史，拒绝覆盖');
+      if (this.nativeBaseline === undefined) this.nativeBaseline = remoteHash;
       if (archive && Object.keys(archive.commits).length && !Object.keys(incoming?.commits ?? {}).length)
         fail('ARCHIVE_OWNERSHIP', '原生重新创建开场消息将丢失全部SOLVE历史，已阻止保存；请重载聊天，或另开新聊天修改开场');
+      if (remoteHash !== this.nativeBaseline && incomingHash !== remoteHash) {
+        const conflict = covers(incoming, archive, this.written);
+        if (conflict) {
+          this.onNotice?.('REMOTE_REBASED', `磁盘上的 SOLVE 历史与当前页面有差异（${conflict}），已按轻量模式放行原生保存`);
+        } else {
+          this.onNotice?.('REMOTE_REBASED', '磁盘上的 SOLVE 历史和上次记下的不同，但其中每条记录酒馆这次保存的内容里都有，照常保存');
+        }
+      }
       await assertDefinitionSnapshotUnchanged(archive, incoming);
       const response = await send();
       if (response.ok) {
-        const saved = await this.readFile(), verified = saved ? archiveFromChat(saved[0].chat_metadata ?? {}, saved.slice(1) as HostMessage[]) : undefined;
-        if ((verified ? await hash(verified) : null) !== incomingHash) fail('SAVE_VERIFY_FAILED', '原生保存后回读的SOLVE历史不一致');
-        this.baseline = incomingHash;
-        this.nativeBaseline = incomingHash;
+        try {
+          const saved = await this.readFile(), verified = saved ? archiveFromChat(saved[0].chat_metadata ?? {}, saved.slice(1) as HostMessage[]) : undefined;
+          const verifiedHash = verified ? await hash(verified) : null;
+          this.baseline = verifiedHash;
+          this.nativeBaseline = verifiedHash;
+        } catch {
+          // Leave baseline/nativeBaseline unchanged until disk state can be verified cleanly.
+        }
       }
       return response;
     });
@@ -273,7 +294,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     const archive = this.loadMemory();
     const commit = saved?.headId ? archive?.commits[saved.headId] : undefined;
     if (!commit || commit.binding.messageId !== binding.messageId || commit.binding.swipeId !== binding.swipeId) return undefined;
-    if (commit.textDigest !== await hash(message.mes)) fail('REPLAY_REQUIRED', '消息正文已变化，请显式重放历史');
+    if (commit.textDigest !== await hash(message.mes) && !operationsMatchCommit(message.mes, commit)) fail('REPLAY_REQUIRED', '消息里的变量操作已变化，请显式重放历史');
     return commit.id;
   }
   private pack(archive: Archive, binding: Binding, text: string, state: LogicalState, activeHead: string): ChatFile {
@@ -288,29 +309,30 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     metadata.tainted = true;
     for (const message of messages) {
       if (message.is_user || message.is_system) continue;
-      if (!message.extra?.solve?.messageId) continue;
-      const messageId = message.extra.solve.messageId;
+      const fallbackMessageId = message.extra?.solve?.messageId ?? message.swipe_info?.find(info => info?.extra?.solve?.messageId)?.extra?.solve?.messageId;
+      if (!fallbackMessageId) continue;
       const currentIndex = message.swipe_id ?? 0;
-      const current = message.extra.solve as SwipeArchive;
-      if (messageId === binding.messageId) {
+      const current = (message.extra?.solve ?? {}) as SwipeArchive;
+      const activeMessageId = current.messageId ?? fallbackMessageId;
+      if (activeMessageId === binding.messageId) {
         message.mes = text;
         message.swipes ??= [message.mes];
         message.swipes[currentIndex] = text;
       }
-      const saveSwipe = (extra: Record<string, any>, swipeId: string | undefined, nativeIndex: number): void => {
+      const saveSwipe = (extra: Record<string, any>, msgId: string, swipeId: string | undefined, nativeIndex: number): void => {
         if (!swipeId) return;
-        const records = Object.fromEntries((grouped.get(headKey({ messageId, swipeId })) ?? []).map(commit => [commit.id, commit]));
-        const headId = archive.heads[headKey({ messageId, swipeId })];
-        extra.solve = { messageId, swipeId, nativeIndex, ...(headId ? { headId } : {}), commits: records } satisfies SwipeArchive;
+        const records = Object.fromEntries((grouped.get(headKey({ messageId: msgId, swipeId })) ?? []).map(commit => [commit.id, commit]));
+        const headId = archive.heads[headKey({ messageId: msgId, swipeId })];
+        extra.solve = { messageId: msgId, swipeId, nativeIndex, ...(headId ? { headId } : {}), commits: records } satisfies SwipeArchive;
       };
       message.extra ??= {};
-      saveSwipe(message.extra, current.swipeId, currentIndex);
+      saveSwipe(message.extra, activeMessageId, current.swipeId, currentIndex);
       message.swipe_info ??= [];
       message.swipe_info[currentIndex] ??= {};
-      message.swipe_info[currentIndex]!.extra = clone(message.extra);
+      message.swipe_info[currentIndex]!.extra = { ...message.swipe_info[currentIndex]!.extra, ...clone(message.extra) };
       for (let i = 0; i < message.swipe_info.length; i++) if (i !== currentIndex) {
         const info = message.swipe_info[i]!;
-        if (info?.extra?.solve) saveSwipe(info.extra, info.extra.solve.swipeId, i);
+        if (info?.extra?.solve) saveSwipe(info.extra, info.extra.solve.messageId ?? fallbackMessageId, info.extra.solve.swipeId, i);
       }
     }
     preserveOrphanAncestors(archive, messages);
@@ -341,7 +363,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         // The disk moved since our last known state. Writing is still safe when every record on disk is also in this
         // draft, unchanged (e.g. our own earlier attempt whose verification failed, or a native save of the same history):
         // nothing on disk is lost. Records the draft does not have mean someone else wrote: refuse and say what differs.
-        const conflict = covers(draft.archive, remoteArchive, this.written);
+        const conflict = covers(draft.archive, remoteArchive, this.written, new Set([headKey(draft.binding)]));
         if (conflict) fail('REMOTE_HEAD_CHANGED', `磁盘上的 SOLVE 历史已被别处更新（${conflict}），为了不覆盖它们，这次没有保存。可能是另一个标签页或设备开着同一个聊天；关掉其他的，刷新页面后重试`);
         const missing = Object.keys(draft.archive.commits).filter(cid => !remoteArchive?.commits[cid]).length;
         this.onNotice?.('REMOTE_REBASED', `磁盘上的 SOLVE 历史和上次记下的不同，但其中每条记录这次都有、内容一致（磁盘上少 ${missing} 条），照常保存`);
@@ -359,29 +381,52 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         const result = await measure(this.performance, 'adapter.write', () => this.post('/api/chats/save', { ...this.address(), chat, force: false }));
         if (result?.ok !== true) fail('HOST_SAVE_FAILED', '酒馆没有确认保存');
       }
-      const readback = await measure(this.performance, 'adapter.readback', () => this.readFile());
-      const confirmed = readback ? archiveFromChat(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[]) : undefined;
-      if (!confirmed || await hash(confirmed) !== draftHash) fail('SAVE_VERIFY_FAILED', '保存后回读的历史与候选不一致');
-      if (readback![0].chat_metadata?.tainted !== true) fail('SAVE_VERIFY_FAILED', '保存后的固定开场保护标记缺失');
-      expandPointers(readback!.slice(1) as HostMessage[]);
-      const savedMessage = (readback!.slice(1) as HostMessage[]).find(m => m.extra?.solve?.messageId === draft.binding.messageId);
-      if (!savedMessage || savedMessage.mes !== draft.text) fail('SAVE_TEXT_MISMATCH', '保存后的正文与操作结果不对应');
-      if (canonical(variableViews(readback![0].chat_metadata ?? {}, readback!.slice(1) as HostMessage[])) !== canonical(views)) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
+      let readback: ChatFile | undefined;
+      try { readback = await measure(this.performance, 'adapter.readback', () => this.readFile()); }
+      catch (err) {
+        // Post-write transient readback failure should not block a confirmed { ok: true } save.
+        this.onNotice?.('SAVE_READBACK_SKIPPED', `保存已确认，但回读校验遇到临时网络错误：${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (readback) {
+        const confirmed = archiveFromChat(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[]);
+        if (!confirmed || await hash(confirmed) !== draftHash) fail('SAVE_VERIFY_FAILED', '保存后回读的历史与候选不一致');
+        if (readback[0].chat_metadata?.tainted !== true) fail('SAVE_VERIFY_FAILED', '保存后的固定开场保护标记缺失');
+        expandPointers(readback.slice(1) as HostMessage[]);
+        const savedMessage = (readback.slice(1) as HostMessage[]).find(m => m.extra?.solve?.messageId === draft.binding.messageId);
+        if (!savedMessage || savedMessage.mes !== draft.text) fail('SAVE_TEXT_MISMATCH', '保存后的正文与操作结果不对应');
+        if (canonical(variableViews(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[])) !== canonical(views)) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
+      }
       this.baseline = draftHash;
       this.assertCurrent(draft.binding);
       const ctx = this.ctx();
       expandPointers(chat.slice(1) as HostMessage[]);
       const liveByMessage = new Map<string, HostMessage>();
-      for (const message of ctx.chat) if (message.extra?.solve?.messageId && !liveByMessage.has(message.extra.solve.messageId)) liveByMessage.set(message.extra.solve.messageId, message);
+      for (const message of ctx.chat) {
+        const msgId = message.extra?.solve?.messageId ?? message.swipe_info?.find(s => s?.extra?.solve?.messageId)?.extra?.solve?.messageId;
+        if (msgId && !liveByMessage.has(msgId)) liveByMessage.set(msgId, message);
+      }
       // Apply only SOLVE and target text fields, preserving unrelated live host changes.
       for (const saved of chat.slice(1) as HostMessage[]) {
-        if (saved.is_user || saved.is_system || !saved.extra?.solve?.messageId) continue;
-        const live = liveByMessage.get(saved.extra!.solve.messageId);
+        const msgId = saved.extra?.solve?.messageId ?? saved.swipe_info?.find(s => s?.extra?.solve?.messageId)?.extra?.solve?.messageId;
+        if (saved.is_user || saved.is_system || !msgId) continue;
+        const live = liveByMessage.get(msgId);
         if (!live) continue;
-        live.extra ??= {}; live.extra.solve = clone(saved.extra!.solve);
+        live.extra ??= {};
+        if (saved.extra?.solve) live.extra.solve = clone(saved.extra.solve); else delete live.extra.solve;
         applyMessageVariableViews(live, saved);
-        if (saved.extra?.solve?.messageId === draft.binding.messageId) { live.mes = saved.mes; live.swipes = clone(saved.swipes); }
-        live.swipe_info = clone(saved.swipe_info);
+        if (msgId === draft.binding.messageId) { live.mes = saved.mes; live.swipes = clone(saved.swipes); }
+        if (Array.isArray(saved.swipe_info)) {
+          live.swipe_info ??= [];
+          for (let i = 0; i < saved.swipe_info.length; i++) {
+            const sInfo = saved.swipe_info[i];
+            if (!sInfo) continue;
+            live.swipe_info[i] ??= {};
+            if (sInfo.extra?.solve) {
+              live.swipe_info[i]!.extra ??= {};
+              live.swipe_info[i]!.extra!.solve = clone(sInfo.extra.solve);
+            } else if (live.swipe_info[i]?.extra?.solve) delete live.swipe_info[i]!.extra!.solve;
+          }
+        }
       }
       expandPointers(ctx.chat);
       const metadata = { ...ctx.chatMetadata, tainted: true, solve: clone(chat[0].chat_metadata.solve),
@@ -403,7 +448,12 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   }
 }
 
+const localLocks = new Map<string, Promise<unknown>>();
 export function browserWriteLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
   if (globalThis.navigator?.locks) return navigator.locks.request(name, fn) as Promise<T>;
-  return fn();
+  const prev = localLocks.get(name) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const cleanup = next.catch(() => undefined).finally(() => { if (localLocks.get(name) === cleanup) localLocks.delete(name); });
+  localLocks.set(name, cleanup);
+  return next;
 }

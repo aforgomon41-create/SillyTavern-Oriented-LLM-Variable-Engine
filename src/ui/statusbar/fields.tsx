@@ -204,22 +204,28 @@ function ItemTile({ path }: { path: Path }) {
 /** Compact entity summary; `summary` lists relative paths ($user = the player's id). */
 export function EntityCard({ path, summary, onOpen }: { path: Path; summary?: string[]; onOpen?: () => void }) {
   const m = useModel(), K = useKit(), v = m.value(path) ?? {};
+  if (m.dormant(path) || m.spoiler(path) === 'hidden') return null;
+  const veiled = m.spoiler(path) === 'spoiler';
   const user = m.userId;
   const resolve = (rel: string): Path => rel.split('.').map(k => k === '$user' ? user ?? '$user' : k);
   const fields = summary ?? m.children(path).filter(k => ['enum', 'string'].includes(m.meta([...path, k])?.type ?? '') && k !== 'name').slice(0, 3);
-  const badges = fields.filter(f => m.meta([...path, ...resolve(f)])?.type === 'enum');
+  const badges = fields.filter(f => m.meta([...path, ...resolve(f)])?.type === 'enum' && m.spoiler([...path, ...resolve(f)]) === 'public');
   const others = fields.filter(f => !badges.includes(f));
   return (
     <div {...solve('entity-card')}>
-      <K.Card title={<button type="button" {...solve('entity-title')} onClick={onOpen} disabled={!onOpen}>{v.name ?? path.at(-1)}{v.alias ? <small>「{v.alias}」</small> : null}</button>}
+      <K.Card title={<button type="button" {...solve('entity-title')} onClick={onOpen} disabled={!onOpen}>{veiled ? '？？？' : <>{v.name ?? path.at(-1)}{v.alias ? <small>「{v.alias}」</small> : null}</>}</button>}
         meta={badges.map(b => <K.Badge key={b} tone="accent">{String(m.value([...path, ...resolve(b)]))}</K.Badge>)}>
         <div {...solve('summary')}>
           {others.map(rel => {
             const full = [...path, ...resolve(rel)], value = m.value(full);
-            if (value === undefined || isEmpty(value)) return null;
+            if (value === undefined || isEmpty(value) || m.dormant(full) || m.spoiler(full) === 'hidden') return null;
             const meta = m.meta(full);
-            if (meta?.type === 'record' && (m.widget(full) === 'meters' || Object.values(value).every(isGauge))) return <Mixed key={rel} entries={Object.entries(value).slice(0, 2)} />;
-            if (typeof value === 'number' && meta?.min !== undefined && meta.max !== undefined && rel.includes('$user')) return <CenterMeter key={rel} label={`对${m.entityName(user ?? '')}${m.label(full)}`} value={value} min={meta.min} max={meta.max} />;
+            if (meta?.type === 'record' && (m.widget(full) === 'meters' || Object.values(value).every(isGauge))) {
+              return <Guarded key={rel} path={full}><Mixed entries={Object.entries(value).slice(0, 2)} /></Guarded>;
+            }
+            if (typeof value === 'number' && meta?.min !== undefined && meta.max !== undefined && rel.includes('$user')) {
+              return <Guarded key={rel} path={full}><CenterMeter label={`对${m.entityName(user ?? '')}${m.label(full)}`} value={value} min={meta.min} max={meta.max} /></Guarded>;
+            }
             return <Field key={rel} path={full} compact />;
           })}
         </div>

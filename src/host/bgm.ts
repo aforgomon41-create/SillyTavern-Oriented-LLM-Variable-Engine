@@ -21,7 +21,8 @@ export class BgmPlayer {
   private url?: string;
   private selection: BgmSelection = { source: 'none' };
   private blocked = false;
-  private fades = new Set<ReturnType<typeof setInterval>>();
+  private fades = new Map<HTMLAudioElement, ReturnType<typeof setInterval>>();
+  private audios = new Set<HTMLAudioElement>();
   private unlock?: () => void;
   private listeners = new Set<() => void>();
   constructor(private scope: any, private source: Source) { this.prefs = this.load(); }
@@ -62,14 +63,31 @@ export class BgmPlayer {
     if (url !== this.url) this.switchTo(url);
     this.notify();
   }
+  private releaseAudio(audio: HTMLAudioElement): void {
+    const timer = this.fades.get(audio);
+    if (timer) { clearInterval(timer); this.fades.delete(audio); }
+    audio.pause();
+    audio.removeAttribute('src');
+    try { audio.load(); } catch { /* jsdom/sandbox */ }
+    this.audios.delete(audio);
+  }
   private switchTo(url: string | undefined): void {
     this.url = url;
     const previous = this.current;
     this.current = undefined;
-    if (previous) this.fade(previous, 0, () => { previous.pause(); previous.src = ''; });
-    if (!url || typeof this.scope.Audio !== 'function') return;
+    if (previous) this.fade(previous, 0, () => this.releaseAudio(previous));
+    if (!url || typeof this.scope.Audio !== 'function') {
+      this.unlock?.(); this.blocked = false;
+      return;
+    }
     const audio: HTMLAudioElement = new this.scope.Audio();
     audio.src = url; audio.loop = true; audio.volume = 0; audio.preload = 'auto';
+    audio.addEventListener?.('error', () => {
+      if (this.current === audio) { this.current = undefined; this.url = undefined; }
+      this.releaseAudio(audio);
+      this.notify();
+    });
+    this.audios.add(audio);
     this.current = audio;
     this.start(audio);
   }
@@ -92,19 +110,22 @@ export class BgmPlayer {
     this.unlock = () => { doc.removeEventListener('pointerdown', retry, true); doc.removeEventListener('keydown', retry, true); this.unlock = undefined; };
   }
   private fade(audio: HTMLAudioElement, to: number, done?: () => void): void {
+    const prev = this.fades.get(audio);
+    if (prev) clearInterval(prev);
     const from = audio.volume, steps = 15;
     let i = 0;
     const timer = setInterval(() => {
       i++;
       audio.volume = Math.max(0, Math.min(1, from + (to - from) * (i / steps)));
-      if (i >= steps) { clearInterval(timer); this.fades.delete(timer); done?.(); }
+      if (i >= steps) { clearInterval(timer); if (this.fades.get(audio) === timer) this.fades.delete(audio); done?.(); }
     }, 100);
-    this.fades.add(timer);
+    this.fades.set(audio, timer);
   }
   dispose(): void {
-    for (const timer of this.fades) clearInterval(timer);
-    this.fades.clear(); this.unlock?.();
-    if (this.current) { this.current.pause(); this.current.src = ''; }
+    for (const timer of this.fades.values()) clearInterval(timer);
+    this.fades.clear(); this.unlock?.(); this.blocked = false;
+    for (const audio of [...this.audios]) this.releaseAudio(audio);
+    if (this.current) this.releaseAudio(this.current);
     this.current = undefined; this.url = undefined; this.listeners.clear();
   }
 }

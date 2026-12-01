@@ -332,7 +332,7 @@ export function compileStructure(description: StructureDescription): Definition 
     display: { ...(clone(description.display ?? {}) as DisplaySpec), labels: out.labels, spoiler: out.spoiler, as: out.as, fields: out.fields,
       ...(images.length ? { images: images as unknown as Json } : {}),
       ...(description.label ? { title: description.label } : {}) },
-    runtimeBindings: { build: `structure:${description.id}@${description.version}`, dependencies: { typedRefs: typedRefs.length ? 'v1' : 'none' } },
+    runtimeBindings: { build: `structure:${description.id}@${description.version}`, dependencies: { typedRefs: typedRefs.length ? 'v1' : 'none', ...(typedRefs.length ? { refTargets: typedRefs } : {}) } },
     // References must point at entities of the declared type (entity IDs are global).
     ...(typedRefs.length ? { validateState: (state) => checkRefTypes(definition as CompiledDefinition, state as any, typedRefs) } : {}),
   };
@@ -373,9 +373,9 @@ function imageFields(out: Collected, declared: Record<string, StructureModule>):
   return found;
 }
 function groupMembers(modules: Record<string, ModuleSpec>): Record<string, string[]> {
-  const groups: Record<string, string[]> = {};
-  for (const [name, m] of Object.entries(modules)) if (m.exclusive) (groups[m.exclusive] ??= []).push(name);
-  return groups;
+  const groups: Record<string, string[]> = Object.create(null);
+  for (const [name, m] of Object.entries(modules)) if (m.exclusive) { safeKey(m.exclusive); (groups[m.exclusive] ??= []).push(name); }
+  return { ...groups };
 }
 function checkRefTypes(def: CompiledDefinition, state: Parameters<NonNullable<Definition['validateState']>>[0], typed: Collected['typedRefs']): void {
   const graph = new EntityGraph(def, state as any);

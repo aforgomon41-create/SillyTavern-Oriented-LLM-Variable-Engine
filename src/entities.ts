@@ -29,36 +29,38 @@ export class EntityGraph {
       }
     }
     for (const spec of definition.refs ?? []) for (const found of expand(state.data, spec.path)) {
+      const refPath = pointer(found.parts);
       if (spec.kind === 'single') {
         if (found.value !== null) this.addRef(found.value, found.parts, spec);
       } else if (spec.kind === 'array') {
-        if (!Array.isArray(found.value)) fail('REF_TYPE', '数组引用字段必须为数组');
+        if (!Array.isArray(found.value)) fail('REF_TYPE', '数组引用字段必须为数组', refPath);
         const ids = new Set<string>();
         found.value.forEach((value, i) => {
-          const target = this.refId(value);
-          if (ids.has(target)) fail('DUPLICATE_REFERENCE', '引用数组有重复目标');
-          ids.add(target); this.addRef(value, [...found.parts, String(i)], spec);
+          const itemPath = [...found.parts, String(i)];
+          const target = this.refId(value, pointer(itemPath));
+          if (ids.has(target)) fail('DUPLICATE_REFERENCE', '引用数组有重复目标', pointer(itemPath));
+          ids.add(target); this.addRef(value, itemPath, spec);
         });
       } else {
-        if (!found.value || Array.isArray(found.value) || typeof found.value !== 'object') fail('REF_TYPE', '字典引用必须为对象');
+        if (!found.value || Array.isArray(found.value) || typeof found.value !== 'object') fail('REF_TYPE', '字典引用必须为对象', refPath);
         for (const key of Object.keys(found.value)) this.addRef(key, [...found.parts, key], spec);
       }
     }
   }
   private add(id: string, parts: string[], value: unknown, spec: EntitySpec): void {
     safeKey(id);
-    if (!id || /[.@]/u.test(id)) fail('INVALID_ENTITY_ID', '实体 ID 不含点号或 @');
+    if (!id || /[.@]/u.test(id)) fail('INVALID_ENTITY_ID', '实体 ID 不含点号或 @', pointer(parts));
     if (!value || typeof value !== 'object' || Array.isArray(value)) fail('ENTITY_TYPE', '实体必须是对象', pointer(parts));
-    if (this.entities.has(id)) fail('DUPLICATE_ENTITY_ID', `实体 ID 重复：${id}`);
+    if (this.entities.has(id)) fail('DUPLICATE_ENTITY_ID', `实体 ID 重复：${id}`, pointer(parts));
     const entry = { id, pointer: pointer(parts), type: spec.type };
     this.entities.set(id, entry); this.byPointer.set(entry.pointer, entry);
   }
-  private refId(value: unknown): string {
-    if (typeof value !== 'string' || !value) fail('REF_TYPE', '引用必须是实体 ID 字符串');
+  private refId(value: unknown, path?: string): string {
+    if (typeof value !== 'string' || !value) fail('REF_TYPE', '引用必须是实体 ID 字符串', path);
     return value.startsWith('@') ? value.slice(1) : value;
   }
   private addRef(value: unknown, parts: string[], spec: RefEntry['spec']): void {
-    const target = this.refId(value);
+    const target = this.refId(value, pointer(parts));
     if (!this.entities.has(target)) { if (this.partial) return; fail('DANGLING_REFERENCE', `引用目标不存在：${target}`, pointer(parts)); }
     this.refs.push({ pointer: pointer(parts), target, spec });
   }
@@ -73,7 +75,7 @@ export class EntityGraph {
     if (parts.some(p => !p)) fail('INVALID_PATH', '路径不能有空片段', path);
     if (parts[0]!.startsWith('@')) {
       const id = parts[0]!.slice(1);
-      if (aliases[id] && aliases[id] !== id) fail('AMBIGUOUS_ALIAS', `ID ${id} 已重命名为 ${aliases[id]}；请使用实际 ID`, path);
+      if (Object.hasOwn(aliases, id) && aliases[id] !== id) fail('AMBIGUOUS_ALIAS', `ID ${id} 已重命名为 ${aliases[id]}；请使用实际 ID`, path);
       const entity = this.entities.get(id);
       if (!entity) fail('ENTITY_NOT_FOUND', `实体不存在：${id}`, path);
       return [...segments(entity.pointer), ...parts.slice(1).map(k => { safeKey(k); return k; })];

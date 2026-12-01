@@ -150,12 +150,12 @@ const TOKEN = /\{([\w.@]+)\}/gu;
 export function fill(template: Json, vars: Vars): Json {
   if (typeof template === 'string') {
     const whole = /^(-?)\{([\w.@]+)\}$/u.exec(template);
-    if (whole && whole[2]! in vars) {
+    if (whole && Object.hasOwn(vars, whole[2]!)) {
       const v = vars[whole[2]!];
       if (whole[1]) return typeof v === 'number' ? -v : `-${String(v ?? '')}`;
       return v === undefined ? null : v;
     }
-    return template.replace(TOKEN, (all, key: string) => key in vars ? String(vars[key] ?? '') : all);
+    return template.replace(TOKEN, (all, key: string) => Object.hasOwn(vars, key) ? String(vars[key] ?? '') : all);
   }
   if (Array.isArray(template)) return template.map(t => fill(t, vars));
   if (isObj(template)) return Object.fromEntries(Object.entries(template).map(([k, v]) => [String(fill(k, vars)), fill(v as Json, vars)]));
@@ -185,7 +185,7 @@ export function holds(cond: Cond | undefined, view: Record<string, any>, vars: V
   if (!cond) return true;
   return Object.entries(cond).every(([key, raw]) => {
     const c = fill(raw as Json, vars) as Json | Compare;
-    const value = key.startsWith('@') ? read(String(fill(key.slice(1), vars)).split('.')) : view[key];
+    const value = key.startsWith('@') ? read(String(fill(key.slice(1), vars)).split('.')) : Object.hasOwn(view, key) ? view[key] : undefined;
     return compare(value, c);
   });
 }

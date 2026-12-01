@@ -123,26 +123,34 @@ test('损坏本地草稿不阻止打开正式历史，显式放弃后可继续',
   fresh.dispose(); cache.close();
 });
 
-test('原生删除末尾楼层可继续生成，删除中间楼层保留旧祖先并可重放', async () => {
+test('原生删除末尾楼层可继续生成，删除中间楼层自动无感重演并保留旧祖先', async () => {
   const { controller, ctx, addReply, emit, saveNative } = await setup();
   const first = addReply(); const a = await controller.processMessage(first); const second = addReply(); await controller.processMessage(second);
   await emit('start', 'regenerate', {}, false); ctx.chat.pop(); await emit('delete', ctx.chat.length); saveNative();
   assert.equal(controller.ready, true); assert.equal(controller.getValue('@alice.hp'), 85);
   addReply('{"$inc":{"@alice.hp":-10}}'); saveNative(); await emit('end'); assert.equal(controller.getValue('@alice.hp'), 75);
-  ctx.chat.splice(first, 1); await emit('delete', ctx.chat.length); saveNative();
-  assert.equal(controller.ready, false); assert.ok(controller.getStatus().reason.includes('中间历史'));
-  await controller.replayFrom(1); assert.equal(controller.getValue('@alice.hp'), 90);
-  assert.equal((await restore(controller.runtime.archive, a!.id)).data.characters && ((await restore(controller.runtime.archive, a!.id)).data.characters as any).alice.hp, 85);
+  ctx.chat.splice(first, 1); saveNative(); await emit('delete', ctx.chat.length);
+  assert.equal(controller.ready, true);
+  assert.equal(controller.getValue('@alice.hp'), 90);
+  assert.ok(controller.journal.read().some(e => e.code === 'AUTO_REPLAY'));
+  assert.equal(((await restore(controller.runtime.archive, a!.id)).data.characters as any).alice.hp, 85);
   controller.dispose();
 });
 
-test('离线改过操作及不一致分支仍可打开调试控制器并显式修复', async () => {
+test('离线改过操作可在打开时自动对齐，遇到语法错误仍保留在调试控制器里人工修复', async () => {
   const { controller, ctx, addReply, def, fetcher, saveNative } = await setup();
   const first = addReply(); await controller.processMessage(first); controller.dispose();
   ctx.chat[first]!.mes = '<solve_operate>{"$inc":{"@alice.hp":-30}}</solve_operate>'; saveNative();
-  const fresh = await attachSillyTavern(def, () => ctx, {}, fetcher); assert.equal(fresh.ready, false);
+  const fresh = await attachSillyTavern(def, () => ctx, {}, fetcher);
+  assert.equal(fresh.ready, true);
+  assert.equal(fresh.getValue('@alice.hp'), 70);
   assert.equal((await fresh.inspectCommit()).commit.id, fresh.runtime.headId);
-  await fresh.replayFrom(first); assert.equal(fresh.getValue('@alice.hp'), 70); fresh.dispose();
+  fresh.dispose();
+
+  ctx.chat[first]!.mes = '<solve_operate>{invalid json}</solve_operate>'; saveNative();
+  const broken = await attachSillyTavern(def, () => ctx, {}, fetcher);
+  assert.equal(broken.ready, false);
+  broken.dispose();
 });
 
 test('停止生成与独立连接预设路径可观察，渲染过滤不修改原文', async () => {

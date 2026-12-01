@@ -16,7 +16,9 @@ const KEY = (k: InjectKey) => `solve_inject_${INJECTS.findIndex(x => x.key === k
 const POSITION = { before: 2, after: 0, chat: 1 } as const;
 const ROLE = { system: 0, user: 1, assistant: 2 } as const;
 const MACROS: Record<InjectKey, RegExp> = {
-  sop: /\{\{\s*solve_SOP\b/iu, schema: /\{\{\s*solve_schema\b/iu, guide: /\{\{\s*solve_guide\b/iu, data: /\{\{\s*solve_(?:toon|json)\b/iu, feedback: /\{\{\s*solve_feedback\b/iu,
+  sop: /\{\{\s*solve_SOP\b/iu, schema: /\{\{\s*solve_schema\b/iu, guide: /\{\{\s*solve_guide\b/iu,
+  data: /\{\{\s*solve_(?:toon|json)(?:\s*\}\}|\s*::\s*(?:full|narrative|operator)\s*\}\})/iu,
+  feedback: /\{\{\s*solve_feedback\b/iu,
 };
 
 export function readInjectPrefs(scope: any): InjectPrefs {
@@ -34,13 +36,25 @@ export async function detectCardMacros(scope: any): Promise<InjectKey[]> {
   if (char) {
     const d = char.data ?? {};
     texts.push(char.description, char.personality, char.scenario, char.mes_example, d.system_prompt, d.post_history_instructions, d.extensions?.depth_prompt?.prompt);
-    for (const e of d.character_book?.entries ?? []) texts.push(e?.content);
+    for (const e of d.character_book?.entries ?? []) if (!e?.disable && e?.enabled !== false) texts.push(e?.content);
     const world = d.extensions?.world;
     if (world && typeof ctx.loadWorldInfo === 'function') {
-      try { const book = await ctx.loadWorldInfo(world); for (const e of Object.values(book?.entries ?? {}) as any[]) if (!e?.disable) texts.push(e?.content); } catch { /* missing book */ }
+      try { const book = await ctx.loadWorldInfo(world); for (const e of Object.values(book?.entries ?? {}) as any[]) if (!e?.disable && e?.enabled !== false) texts.push(e?.content); } catch { /* missing book */ }
     }
   }
-  for (const p of ctx?.chatCompletionSettings?.prompts ?? []) texts.push(p?.content);
+  const order = ctx?.chatCompletionSettings?.prompt_order;
+  let disabledIds: Set<string> | undefined;
+  if (Array.isArray(order)) {
+    const entry = order.find((g: any) => Array.isArray(g?.order) && g.order.length);
+    if (entry) {
+      disabledIds = new Set<string>();
+      for (const item of entry.order) if (item && item.enabled === false && typeof item.identifier === 'string') disabledIds.add(item.identifier);
+    }
+  }
+  for (const p of ctx?.chatCompletionSettings?.prompts ?? []) {
+    if (disabledIds && typeof p?.identifier === 'string' && disabledIds.has(p.identifier)) continue;
+    texts.push(p?.content);
+  }
   const all = texts.filter((t): t is string => typeof t === 'string').join('\n');
   return (Object.keys(MACROS) as InjectKey[]).filter(k => MACROS[k].test(all));
 }
@@ -92,6 +106,7 @@ export function installInjection(scope: any, controller: () => SillyTavernContro
     try { host().setExtensionPrompt(KEY(k), text, position, depth, false, role); } catch { /* host changed */ }
   };
   let first: { role: string; content: string }[] = [];
+  let seq = 0, disposed = false;
   const clear = () => { first = []; for (const x of INJECTS) set(x.key, '', POSITION.after, 0, ROLE.system); };
   const skip = (type: string, dryRun: boolean, why: string) => {
     clear();
@@ -99,6 +114,7 @@ export function installInjection(scope: any, controller: () => SillyTavernContro
     console.info(`[SOLVE] 本轮没有注入提示词：${why}`);
   };
   const apply = async (type = 'normal', _options?: unknown, dryRun = false) => {
+    const mySeq = ++seq;
     const c = controller();
     let status: any; try { status = c?.getStatus(); } catch { status = undefined; }
     if (!c) return skip(type, dryRun, '当前聊天没有启用 SOLVE');
@@ -109,6 +125,7 @@ export function installInjection(scope: any, controller: () => SillyTavernContro
     const prefs = readInjectPrefs(scope);
     if (prefs.mode === 'off') return skip(type, dryRun, '设置里选了「不注入」');
     const macros = prefs.mode === 'auto' ? await detectCardMacros(scope) : [];
+    if (mySeq !== seq || disposed) return;
     let texts: Record<InjectKey, string>;
     try { texts = injectTexts(c, prefs.format); } catch (error) { return skip(type, dryRun, `读取变量失败：${error instanceof Error ? error.message : String(error)}`); }
     const chatCompletion = host().mainApi === 'openai';
@@ -127,8 +144,25 @@ export function installInjection(scope: any, controller: () => SillyTavernContro
     last = { at: Date.now(), type, dryRun, items };
     console.info('[SOLVE] 本轮注入：' + items.map(i => i.on ? `${i.label} ${i.chars} 字 @${i.where}` : `${i.label}（${i.why}）`).join('；'));
   };
-  const onReady = (data: { chat?: { role: string; content: string }[] }) => { if (first.length && Array.isArray(data?.chat)) data.chat.unshift(...first.map(m => ({ ...m }))); };
+  const onReady = (data: { chat?: { role: string; content: string }[] }) => {
+    if (first.length && Array.isArray(data?.chat)) { data.chat.unshift(...first.map(m => ({ ...m }))); first = []; }
+  };
+  const clearFirst = () => { seq++; first = []; };
   source.on(event, apply);
   if (ready) source.on(ready, onReady);
-  return { dispose: () => { source.removeListener(event, apply); if (ready) source.removeListener(ready, onReady); clear(); }, report: () => last };
+  for (const name of [ctx?.eventTypes?.GENERATION_ENDED, ctx?.eventTypes?.GENERATION_STOPPED, ctx?.eventTypes?.CHAT_CHANGED]) {
+    if (name) source.on(name, clearFirst);
+  }
+  return {
+    dispose: () => {
+      disposed = true; seq++;
+      source.removeListener(event, apply);
+      if (ready) source.removeListener(ready, onReady);
+      for (const name of [ctx?.eventTypes?.GENERATION_ENDED, ctx?.eventTypes?.GENERATION_STOPPED, ctx?.eventTypes?.CHAT_CHANGED]) {
+        if (name) source.removeListener(name, clearFirst);
+      }
+      clear();
+    },
+    report: () => last,
+  };
 }

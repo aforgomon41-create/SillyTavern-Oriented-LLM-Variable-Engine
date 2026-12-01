@@ -432,9 +432,12 @@ function Canvas() {
     set(r.next); select(r.addr);
     note(addrKey(r.addr.slice(0, -1)) === addrKey(p.addr.slice(0, -1)) ? '已调整顺序' : host.length ? `已移进「${nameOf(nodeAt(r.next, host), host.at(-1)!, nodeAt(r.next, host.slice(0, -1)))}」，开局数据里的旧值没有搬过去` : '已变成独立卡片');
   };
+  const dragCleanupRef = React.useRef<(() => void) | undefined>(undefined);
+  React.useEffect(() => () => dragCleanupRef.current?.(), []);
   const begin = (e: React.PointerEvent, p: Payload) => {
     if (e.button !== 0) return;
     e.preventDefault(); e.stopPropagation();
+    dragCleanupRef.current?.();
     const root = (e.currentTarget as Element).getRootNode() as Document | ShadowRoot, sx = e.clientX, sy = e.clientY;
     let moved = false, last: Target | undefined;
     const move = (ev: PointerEvent) => {
@@ -442,8 +445,12 @@ function Canvas() {
       moved = true; last = hit(root, ev.clientX, ev.clientY, p);
       setDrag({ p, x: ev.clientX, y: ev.clientY, ...(last ? { target: last } : {}) });
     };
-    const end = (ev: PointerEvent, ok: boolean) => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', cancel);
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = undefined;
+    };
+    const end = (ev: PointerEvent, ok: boolean) => {
+      cleanup();
       setDrag(undefined);
       if (!ok) return;
       if (moved) drop(p, hit(root, ev.clientX, ev.clientY, p));
@@ -451,6 +458,7 @@ function Canvas() {
       else if (p.kind === 'module') setLens(cur => cur === p.name ? undefined : p.name);
     };
     const up = (ev: PointerEvent) => end(ev, true), cancel = (ev: PointerEvent) => end(ev, false);
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', cancel);
   };
   // A whole top-level card dropped onto another card nests it.

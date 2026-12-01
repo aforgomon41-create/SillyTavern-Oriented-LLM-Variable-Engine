@@ -51,6 +51,7 @@ function storeAction(action: Action): StoredAction {
     ...(action.authorInputs === undefined ? {} : { authorInputs: clone(action.authorInputs) }) };
 }
 function readAction(action: StoredAction): Action {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) fail('STORAGE_INVALID', '操作记录格式无效');
   const common = { actionId: readToken(action.actionId), ...(action.authorInputs === undefined ? {} : { authorInputs: clone(action.authorInputs) }) };
   if (Object.hasOwn(action, 'module')) {
     if (typeof action.module !== 'string' || typeof action.enabled !== 'boolean') fail('STORAGE_INVALID', '模块动作无效');
@@ -60,7 +61,7 @@ function readAction(action: StoredAction): Action {
     if (!action.settings || typeof action.settings !== 'object' || Array.isArray(action.settings)) fail('STORAGE_INVALID', '设置动作无效');
     return { ...common, kind: 'settings', source: 'user', settings: clone(action.settings) };
   }
-  if (!Object.hasOwn(action, 'operations') || (action.source !== undefined && action.source !== 'user')) fail('STORAGE_INVALID', '操作记录来源无效');
+  if (!Object.hasOwn(action, 'operations') || !action.operations || typeof action.operations !== 'object' || (action.source !== undefined && action.source !== 'user')) fail('STORAGE_INVALID', '操作记录来源无效');
   return { ...common, kind: 'operations', source: action.source ?? 'model', operations: clone(action.operations!) };
 }
 export function storeFloor(head: Commit, records: Commit[], storage: StorageV3): StoredFloor {
@@ -106,8 +107,9 @@ export function floorBinding(floor: StoredFloor): { messageId: string; swipeId: 
   return { messageId: readToken(binding[0]), swipeId: readToken(binding[1]) };
 }
 export function readFloor(floor: StoredFloor, owner: { messageId: string; swipeId: string }, storage: CompactStorage): Commit[] {
-  if (floor.version !== storage?.version || ![2, 3].includes(floor.version) || !Array.isArray(storage.contexts)
-    || !floor.commit || !Array.isArray(floor.operations) || !Array.isArray(floor.dataPatch)
+  if (!floor || typeof floor !== 'object' || Array.isArray(floor)
+    || floor.version !== storage?.version || ![2, 3].includes(floor.version) || !Array.isArray(storage.contexts)
+    || !floor.commit || typeof floor.commit !== 'object' || !Array.isArray(floor.operations) || !Array.isArray(floor.dataPatch)
     || (floor.history !== undefined && !Array.isArray(floor.history))) fail('STORAGE_INVALID', '楼层正式记录格式无效');
   const modern = storage.version === 3;
   const actions: Action[] = modern ? floor.operations.map(readAction) : clone(floor.operations) as Action[];
@@ -117,7 +119,8 @@ export function readFloor(floor: StoredFloor, owner: { messageId: string; swipeI
     return clone(values.slice(0, count));
   };
   return [floor, ...(floor.history ?? [])].map(stored => {
-    const metadata = stored.commit, rawContext = storage.contexts[metadata?.context ?? 0];
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored) || !stored.commit || typeof stored.commit !== 'object') fail('STORAGE_INVALID', '历史共享记录格式无效');
+    const metadata = stored.commit, rawContext = storage.contexts[metadata.context ?? 0];
     if (!rawContext || !metadata.id || (stored.operations !== undefined && stored.operationsPrefix !== undefined)
       || (stored.feedback !== undefined && stored.feedbackPrefix !== undefined)
       || (stored.dataSame !== undefined && (stored.dataSame !== 1 || stored.dataPatch !== undefined || !modern))) fail('STORAGE_INVALID', '提交存储上下文或共享记录无效');

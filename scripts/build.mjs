@@ -2,10 +2,13 @@ import { build } from 'esbuild';
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 const { version } = JSON.parse(await readFile('package.json', 'utf8'));
 const sourceUrl = 'https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine';
+const bannerText = `/*! SOLVE ${version} | Copyright 2026 aforgomon41-create and SOLVE contributors | SPDX-License-Identifier: AGPL-3.0-only | Source: SOURCE_CODE.zip included in release packages | Project: ${sourceUrl} | See LICENSE and THIRD_PARTY_NOTICES.txt. */`;
+const builds = [];
 const browserBuild = async options => {
   // Stylesheets imported by the status bar are bundled as text (they are adopted into its shadow root).
   if (!options.entryPoints.some(entry => entry.startsWith('src/debug/'))) options = { loader: { '.css': 'text' }, jsx: 'automatic', ...options, define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{"MODE":"production"}', ...options.define } };
-  const result = await build({ banner: { js: `/*! SOLVE ${version} | Copyright 2026 aforgomon41-create and SOLVE contributors | SPDX-License-Identifier: AGPL-3.0-only | Source: SOURCE_CODE.zip included in release packages | Project: ${sourceUrl} | See LICENSE and THIRD_PARTY_NOTICES.txt. */` }, ...options });
+  const result = await build({ metafile: true, banner: { js: bannerText }, ...options });
+  builds.push(result);
   if (options.sourcemap && options.outfile && options.write !== false) {
     const path = options.outfile + '.map', map = JSON.parse(await readFile(path, 'utf8'));
     // CRLF and LF sources map to the same lines; normalize embedded text for reproducible archives.
@@ -14,6 +17,24 @@ const browserBuild = async options => {
   }
   return result;
 };
+
+// Fail fast if any stylesheet wrapped in `@layer k.components` has unbalanced braces.
+const assertBalancedCss = (css, file) => {
+  let depth = 0, quote = '', comment = false;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i], next = css[i + 1];
+    if (comment) { if (ch === '*' && next === '/') { comment = false; i++; } continue; }
+    if (quote) { if (ch === '\\') { i++; continue; } if (ch === quote) quote = ''; continue; }
+    if (ch === '/' && next === '*') { comment = true; i++; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}' && --depth < 0) throw new Error(`CSS 花括号不配对（多余右括号）：${file}`);
+  }
+  if (depth !== 0) throw new Error(`CSS 花括号不配对（未闭合 ${depth} 层）：${file}`);
+};
+for (const cssFile of ['src/ui/kit-solve/tokens.css', 'src/ui/kit-solve/kit.css', 'src/ui/statusbar/statusbar.css', 'src/ui/debug/debug.css', 'src/ui/builder/builder.css']) {
+  assertBalancedCss(await readFile(cssFile, 'utf8'), cssFile);
+}
 
 await mkdir('dist', { recursive: true });
 await browserBuild({ entryPoints: ['src/index.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/solve.js', sourcemap: true });
@@ -31,8 +52,8 @@ await writeFile('dist/debug-inline.html', inlineHtml);
 const embedded = await browserBuild({ entryPoints: ['src/embedded-entry.ts'], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', write: false, minify: true, define: { SOLVE_DEBUG_HTML: JSON.stringify(inlineHtml) } });
 // The parent realm owns timers and subscriptions even after the importing helper iframe is removed.
 const literal = text => JSON.stringify(text).replaceAll('<', '\\u003c');
-await writeFile('dist/embedded.js', `const SOLVE = (() => {\n  const host = window.parent !== window && window.parent.SillyTavern?.getContext ? window.parent : window;\n  const script = host.document.createElement('script');\n  script.textContent = ${literal(embedded.outputFiles[0].text)};\n  host.document.head.append(script); script.remove();\n  if (host.SOLVE?.version !== ${JSON.stringify(version)}) throw new Error('SOLVE内嵌版本冲突，请统一版本后刷新');\n  const lease = host.SOLVE.use({ kind: 'embedded' });\n  window.addEventListener('pagehide', () => { void lease.dispose(); }, { once: true });\n  return lease;\n})();\n`);
-const packages = new Set(Object.keys(panelBuild.metafile.inputs).map(path => path.match(/^node_modules\/(@[^/]+\/[^/]+|[^/]+)\//)?.[1]).filter(Boolean));
+await writeFile('dist/embedded.js', `${bannerText}\nconst SOLVE = (() => {\n  const host = window.parent !== window && window.parent.SillyTavern?.getContext ? window.parent : window;\n  const cmp = (a, b) => {\n    const p = v => String(v ?? '').split(/[^0-9]+/u).filter(Boolean).slice(0, 3).map(Number);\n    const [a0 = 0, a1 = 0, a2 = 0] = p(a), [b0 = 0, b1 = 0, b2 = 0] = p(b);\n    return a0 !== b0 ? a0 - b0 : a1 !== b1 ? a1 - b1 : a2 - b2;\n  };\n  const expected = ${JSON.stringify(version)};\n  if (host.SOLVE?.version && host.SOLVE.version === expected && (host.SOLVE.source ?? 'embedded')) {\n    console.warn('[SOLVE] 检测到同版本 SOLVE 已加载，卡内嵌单文件将复用已有实例（建议仅保留一份载体避免重复加载）');\n  } else {\n    const script = host.document.createElement('script');\n    script.textContent = ${literal(embedded.outputFiles[0].text)};\n    host.document.head.append(script); script.remove();\n  }\n  if (!host.SOLVE?.version || cmp(host.SOLVE.version, expected) < 0) throw new Error('SOLVE内嵌版本过低，请更新后刷新');\n  if (host.SOLVE.version !== expected) console.warn('[SOLVE] 复用页面已有的较新版本 ' + host.SOLVE.version + '（内嵌包为 ' + expected + '）');\n  const lease = host.SOLVE.use({ kind: 'embedded' });\n  window.addEventListener('pagehide', () => { void lease.dispose(); }, { once: true });\n  return lease;\n})();\n`);
+const packages = new Set(builds.flatMap(b => Object.keys(b.metafile?.inputs ?? {})).map(path => path.match(/^node_modules\/(@[^/]+\/[^/]+|[^/]+)\//)?.[1]).filter(Boolean));
 const notices = [];
 for (const name of [...packages].sort()) {
   const directory = `node_modules/${name}`;
@@ -51,12 +72,16 @@ await writeFile('dist/manifest.json', JSON.stringify({ display_name: 'SOLVE 变�
   auto_update: false, minimum_client_version: '1.19.0' }, null, 2));
 await mkdir('dist/docs', { recursive: true });
 await mkdir('dist/docs/images', { recursive: true });
-for (const name of ['debug-desktop-light.jpg', 'debug-mobile-dark.jpg', 'live-native-desktop.jpg', 'live-mobile-operation.jpg', 'live-preview2-desktop.jpg', 'live-preview2-mobile.jpg', 'world-info-dev3.png', 'png-upload-dev3.png']) await copyFile(`docs/images/${name}`, `dist/docs/images/${name}`);
+for (const entry of await readdir('docs/images', { withFileTypes: true })) {
+  if (entry.isFile() && /\.(?:png|jpe?g|webp|gif|svg)$/iu.test(entry.name)) await copyFile(`docs/images/${entry.name}`, `dist/docs/images/${entry.name}`);
+}
 await copyFile('README.md', 'dist/README.md');
 await copyFile('CONTRIBUTING.md', 'dist/CONTRIBUTING.md');
 await copyFile('CHANGELOG.md', 'dist/CHANGELOG.md');
 await copyFile('LICENSE', 'dist/LICENSE');
 await copyFile('NOTICE', 'dist/NOTICE');
 await writeFile('dist/SOURCE_CODE.md', `# SOLVE ${version} corresponding source\n\nLicense: AGPL-3.0-only. See LICENSE and NOTICE.\n\nRelease packages generated by npm run package include SOURCE_CODE.zip with the actual sources used for this build, a lockfile, tests and build scripts. Package metadata records its SHA256. A standalone development dist is built from the surrounding project workspace; package it before distribution.\n\nProject repository: ${sourceUrl}\n\nBuild with Node.js 22 or later: npm ci, then npm run check:portable. Preserve third-party notices. A repository homepage or an unpublished tag does not replace the corresponding source archive.\n`);
-for (const name of ['README.md', 'development-plan.md', 'backend-design.md', 'frontend-design.md', 'debug-api.md', 'distributions.md', 'implementation-status.md', 'verification.md', 'storage-format.md', 'licensing.md', 'acceptance-release-plan.md', 'release-guide.md', 'authoring.md', 'performance.md', 'browser-acceptance.md']) await copyFile(`docs/${name}`, `dist/docs/${name}`);
+for (const entry of await readdir('docs', { withFileTypes: true })) {
+  if (entry.isFile() && entry.name.endsWith('.md')) await copyFile(`docs/${entry.name}`, `dist/docs/${entry.name}`);
+}
 console.log('已生成动态Import、卡内嵌单文件、原生扩展及React / Radix调试面板。');

@@ -25,8 +25,10 @@ export function visible(m: StatusModel, path: Path | undefined): path is Path {
 export function Pages({ base, pages, label, compact = false, page: controlled, onPage }: {
   base: Path; pages: PageSpec[]; label: string; compact?: boolean; page?: string; onPage?: (p: string) => void;
 }) {
-  const m = useModel(), K = useKit();
-  const shown = pages.filter(p => p.paths.some(r => visible(m, resolveUser(m, base, r))));
+  const m = useModel(), K = useKit(), live = useInteract();
+  const hasRow = (p: Path | undefined): p is Path => !!p && m.meta(p) !== undefined && !m.dormant(p) && m.spoiler(p) !== 'hidden'
+    && ((!isEmpty(m.value(p)) && m.value(p) !== null) || (!!live && !!editFor(m, p)));
+  const shown = pages.filter(p => p.paths.some(r => visible(m, resolveUser(m, base, r)) || (p.as === 'quests' && hasRow(resolveUser(m, base, r)))));
   const [inner, setInner] = React.useState(shown[0]?.label ?? '');
   const page = controlled ?? inner, setPage = (v: string) => { setInner(v); onPage?.(v); };
   const current = shown.find(p => p.label === page) ?? shown[0];
@@ -41,8 +43,8 @@ export function Pages({ base, pages, label, compact = false, page: controlled, o
         </div>
       ) : null}
       <div {...part('page')} data-page={current.as ?? 'default'}>
-        {current.as === 'quests' ? <QuestLog paths={current.paths.map(r => resolveUser(m, base, r)).filter(p => visible(m, p)) as Path[]}
-          groups={(current.groups ?? []).map(g => ({ label: g.label, paths: g.paths.map(r => resolveUser(m, base, r)).filter(p => visible(m, p)) as Path[] }))} />
+        {current.as === 'quests' ? <QuestLog paths={current.paths.map(r => resolveUser(m, base, r)).filter(hasRow) as Path[]}
+          groups={(current.groups ?? []).map(g => ({ label: g.label, paths: g.paths.map(r => resolveUser(m, base, r)).filter(hasRow) as Path[] }))} />
           : <PageBody base={base} paths={current.paths} as={current.as} />}
       </div>
     </div>
@@ -93,8 +95,8 @@ function Part({ path, as }: { path: Path; as?: string }) {
 /** Quest log: objective groups as quest entries, a sentence as the inner voice, checklists as steps. */
 function QuestLog({ paths, groups = [] }: { paths: Path[]; groups?: { label: string; paths: Path[] }[] }) {
   const m = useModel(), live = useInteract();
-  // Editable lines stay visible while empty, so the player can fill them in.
-  const open = (p: Path, v: unknown) => !isEmpty(v) || (!!live && !!editFor(m, p));
+  // Editable lines stay visible while empty, so the player can fill them in; dormant/hidden entries stay hidden.
+  const open = (p: Path, v: unknown) => m.meta(p) !== undefined && !m.dormant(p) && m.spoiler(p) !== 'hidden' && (!isEmpty(v) || (!!live && !!editFor(m, p)));
   const rows: React.ReactNode[] = [];
   const walk = (p: Path) => {
     const meta = m.meta(p), v = m.value(p);

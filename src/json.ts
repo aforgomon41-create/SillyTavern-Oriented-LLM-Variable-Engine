@@ -35,7 +35,7 @@ export function canonical(value: unknown): string {
   function encode(item: unknown, depth: number): string {
     if (depth > 128) fail('DEPTH_LIMIT', 'JSON 嵌套超过限制');
     if (item === null || typeof item === 'string' || typeof item === 'boolean') return JSON.stringify(item);
-    if (typeof item === 'number' && Number.isFinite(item)) return JSON.stringify(item);
+    if (typeof item === 'number' && Number.isFinite(item)) return JSON.stringify(item === 0 ? 0 : item);
     if (typeof item !== 'object' || item === null) fail('NOT_JSON', '状态必须是有限、可序列化 JSON');
     if (seen.has(item)) fail('NOT_JSON', '不允许循环引用');
     const prototype = Object.getPrototypeOf(item);

@@ -143,7 +143,8 @@ export function StateEditor({ c, m, state, ready, busy, run, focus, advanced }: 
   // Live preview of the whole change list.
   const batch = React.useMemo(() => batchOf(changes), [changes]);
   React.useEffect(() => {
-    if (!changes.length) { setResult(undefined); return undefined; }
+    setResult(undefined);
+    if (!changes.length) return undefined;
     let live = true;
     const t = setTimeout(() => {
       c.preview(batch as never, narrate.trim() ? { narrate: narrate.trim() } : undefined)

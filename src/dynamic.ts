@@ -12,12 +12,12 @@ export async function install(options: { kind?: Exclude<Carrier, 'native'> } = {
   const cleanup = () => { disposed = true; abort.abort(); void lease?.dispose(); };
   window.addEventListener('pagehide', cleanup, { once: true });
   try {
-    if (!host.SOLVE) {
+    if (!host.SOLVE || compareVersion(VERSION, String(host.SOLVE.version ?? '0.0.0')) > 0) {
       const key = '__SOLVE_LOADING__';
       host[key] ??= new Promise<void>((resolve, reject) => {
         const script = host.document.createElement('script'); script.type = 'module';
         script.src = new URL('./runtime.js', import.meta.url).href;
-        script.onload = () => { script.remove(); resolve(); };
+        script.onload = () => { script.remove(); delete host[key]; resolve(); };
         script.onerror = () => { script.remove(); delete host[key]; reject(new Error('SOLVE动态模块加载失败，请检查地址和CORS设置')); };
         host.document.head.append(script);
       });
@@ -25,7 +25,11 @@ export async function install(options: { kind?: Exclude<Carrier, 'native'> } = {
     }
     if (!host.SOLVE?.use) throw new Error('SOLVE共享运行时启动失败，请检查酒馆控制台');
     warnIfOtherCopy(host);
-    if (host.SOLVE.version !== VERSION) throw new Error(`SOLVE版本冲突：需要${VERSION}，页面为${host.SOLVE.version}`);
+    if (host.SOLVE.version !== VERSION) {
+      const text = `页面已有另一版本 SOLVE（${host.SOLVE.version}），当前脚本为 ${VERSION}，已自动复用页面运行时继续。`;
+      console.warn('[SOLVE] ' + text);
+      try { host.toastr?.warning(text, 'SOLVE 版本提示', { timeOut: 8000 }); } catch { /* no toasts */ }
+    }
     const panel = await fetch(new URL('./debug-inline.html', import.meta.url), { signal: abort.signal });
     if (!panel.ok) throw new Error(`SOLVE调试面板加载失败（${panel.status}）`);
     const html = await panel.text();
@@ -33,6 +37,19 @@ export async function install(options: { kind?: Exclude<Carrier, 'native'> } = {
     lease = host.SOLVE.use({ kind: options.kind ?? 'dynamic', debugger: { html } });
     return lease;
   } catch (error) { window.removeEventListener('pagehide', cleanup); throw error; }
+}
+
+function compareVersion(a: string, b: string): number {
+  const parse = (v: string) => { const [m, p] = v.split('-', 2); return { nums: m!.split('.').map(n => Number(n) || 0), pre: p ?? '' }; };
+  const pa = parse(a), pb = parse(b);
+  for (let i = 0; i < Math.max(pa.nums.length, pb.nums.length); i++) {
+    const d = (pa.nums[i] ?? 0) - (pb.nums[i] ?? 0);
+    if (d !== 0) return d > 0 ? 1 : -1;
+  }
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre, undefined, { numeric: true });
 }
 
 /**

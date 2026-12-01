@@ -96,6 +96,7 @@ export class SolveRuntime {
         // Same-Swipe revisions reuse their verified original parent. A certificate
         // is content-bound, so an old ID cannot hide edits to any ancestor.
         const base = !revising ? clone(this.currentState!) : parentId ? await measure(this.performance, 'runtime.base', () => VerifiedHistory.recover(this.history, this.currentArchive, parentId)) : clone(this.currentArchive.geneses[current.genesisId]!.state);
+        if (epoch !== this.epoch || !this.currentState) fail('STALE_ACTION', '恢复基础状态期间选中历史已改变');
         const result = await measure(this.performance, 'runtime.action', () => applyAction(this.core, input, this.currentState!));
         if (epoch !== this.epoch) fail('STALE_ACTION', '计算期间聊天或回复版本已改变');
         const actions = revising ? [...current.actions, input] : [input];
@@ -112,9 +113,11 @@ export class SolveRuntime {
       await this.adapter.assertCurrent(identity);
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存前选中历史已改变');
       await measure(this.performance, 'runtime.save', () => this.adapter.save(clone(draft!)));
-      if (epoch !== this.epoch) fail('STALE_ACTION', '保存期间聊天或回复版本已改变；已写结果保留在原归属');
-      await this.adapter.assertCurrent(identity);
-      if (epoch !== this.epoch) fail('STALE_ACTION', '保存确认期间选中历史已改变');
+      // Disk save succeeded: remove pending draft even if epoch/binding shifted meanwhile.
+      if (epoch !== this.epoch) { this.pending.delete(key); fail('STALE_ACTION', '保存期间聊天或回复版本已改变；已写结果保留在原归属'); }
+      try { await this.adapter.assertCurrent(identity); }
+      catch (error) { this.pending.delete(key); throw error; }
+      if (epoch !== this.epoch) { this.pending.delete(key); fail('STALE_ACTION', '保存确认期间选中历史已改变'); }
       const confirmedState = await measure(this.performance, 'runtime.confirm', () => VerifiedHistory.recover(this.history, draft!.archive, draft!.commit.id));
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存恢复期间选中历史已改变');
       this.currentArchive = clone(draft.archive); this.currentHead = draft.commit.id;

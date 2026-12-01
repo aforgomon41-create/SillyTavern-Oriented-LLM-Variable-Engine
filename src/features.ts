@@ -1,5 +1,6 @@
 import { at, assertJson, canonical, clone, expand, fail, matches, pointer, safeKey } from './json.js';
 import { EntityGraph } from './entities.js';
+import { dormant } from './schema.js';
 import type { BgmTrack, CompiledDefinition, ComputedFormula, Data, Definition, Feedback, Json, ListLimit, LogicalState, PendingMigration, ProjectionRule, SettingsPatch } from './types.js';
 
 /* ---------- computed fields ---------- */
@@ -96,7 +97,7 @@ export function applySettings(def: CompiledDefinition, state: LogicalState, patc
   const settings = clone(state.engineState.settings ?? {});
   const notes: Feedback[] = [];
   for (const [pattern, value] of Object.entries(patch.lists ?? {})) {
-    if (!def.lists?.[pattern]) fail('SETTINGS_TARGET', `未声明的清单：${pattern}`);
+    if (!def.lists || !Object.hasOwn(def.lists, pattern)) fail('SETTINGS_TARGET', `未声明的清单：${pattern}`);
     settings.lists ??= {};
     if (value === null) delete settings.lists[pattern];
     else {
@@ -106,7 +107,7 @@ export function applySettings(def: CompiledDefinition, state: LogicalState, patc
     notes.push({ level: 'L2', code: 'SETTINGS_CHANGED', message: `清单上限：${pattern}`, path: pattern });
   }
   for (const [pattern, value] of Object.entries(patch.maxDelta ?? {})) {
-    if (def.numeric?.[pattern]?.maxDelta === undefined) fail('SETTINGS_TARGET', `未声明单次变化上限的字段：${pattern}`);
+    if (!def.numeric || !Object.hasOwn(def.numeric, pattern) || def.numeric[pattern]?.maxDelta === undefined) fail('SETTINGS_TARGET', `未声明单次变化上限的字段：${pattern}`);
     settings.maxDelta ??= {};
     if (value === null) delete settings.maxDelta[pattern];
     else {
@@ -165,7 +166,11 @@ function stampEntry(rule: { field: string; text: string }, item: unknown, round:
 
 export function moduleData(def: CompiledDefinition, state: LogicalState, name: string): Data {
   const out: Data = {};
-  for (const pattern of def.modules?.[name]?.paths ?? []) for (const found of expand(state.data, pattern)) out[found.parts.join('.')] = clone(found.value) as Json;
+  const probe: LogicalState = { ...state, engineState: { ...state.engineState, activeModules: { ...state.engineState.activeModules, [name]: true } } };
+  for (const pattern of def.modules?.[name]?.paths ?? []) for (const found of expand(state.data, pattern)) {
+    if (dormant(def, probe, found.parts)) continue;
+    out[found.parts.join('.')] = clone(found.value) as Json;
+  }
   return out;
 }
 /** Update the one-shot migration after switching `name` on inside an exclusive group. */
@@ -233,7 +238,7 @@ export function moveUniqueHolds(def: CompiledDefinition, next: LogicalState, pre
 /** Stored state must not have a unique target under two holders. */
 export function assertUniqueHolds(def: CompiledDefinition, state: LogicalState): void {
   const dup = uniqueHolders(def, state)[0];
-  if (dup) fail('UNIQUE_HELD', `${dup.id} 是独一无二的，却同时出现在 ${dup.records.map(r => r.join('.')).join('、')}`);
+  if (dup) fail('UNIQUE_HELD', `${dup.id} 是独一无二的，却同时出现在 ${dup.records.map(r => r.join('.')).join('、')}`, pointer([...dup.records[0]!, dup.id]));
 }
 /** Tells the model which ready-made entities exist: dormant prefabs (appear once, under their own ID) and templates. */
 export function presetText(def: CompiledDefinition, state: LogicalState): string {
@@ -301,9 +306,9 @@ export function applyProjectionRules(rules: ProjectionRule[] | undefined, data: 
       const used = new Set<string>();
       for (const from of rule.from) for (const found of expand(out, from)) {
         const v = found.value;
-        if (typeof v === 'string') used.add(v);
-        else if (Array.isArray(v)) v.forEach(x => typeof x === 'string' && used.add(x));
-        else if (v && typeof v === 'object') Object.keys(v).forEach(k => used.add(k));
+        if (typeof v === 'string') used.add(v.replace(/^@/u, ''));
+        else if (Array.isArray(v)) v.forEach(x => typeof x === 'string' && used.add(x.replace(/^@/u, '')));
+        else if (v && typeof v === 'object') Object.keys(v).forEach(k => used.add(k.replace(/^@/u, '')));
       }
       for (const [key, item] of Object.entries(collection)) if (!used.has(key)) collection[key] = keepFields(item, rule.keep);
     } else {
@@ -328,6 +333,37 @@ export function describeProjection(rules: ProjectionRule[] | undefined): Json | 
 
 /* ---------- background music ---------- */
 
+export function isSafeMediaUrl(value: unknown, kind: 'image' | 'audio'): value is string {
+  if (typeof value !== 'string') return false;
+  const url = value.trim();
+  if (!url || /[\u0000-\u001f\u007f]/u.test(url)) return false;
+  if (url.startsWith('/')) {
+    if (url.startsWith('//')) return false;
+    const clean = url.split(/[?#]/u)[0]!;
+    if (clean.split('/').includes('..')) return false;
+    return !/^\/api(?:\/|$)/iu.test(clean);
+  }
+  if (/^blob:/iu.test(url)) return true;
+  if (kind === 'image') {
+    if (/^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/iu.test(url)) return true;
+    return false;
+  }
+  if (/^data:audio\/[a-z0-9.+-]+(?:;[^,]*)?,/iu.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch { return false; }
+}
+export function isSafeHttpOrMediaUrl(value: unknown, kind: 'image' | 'audio'): value is string {
+  if (isSafeMediaUrl(value, kind)) return true;
+  if (kind === 'image' && typeof value === 'string') {
+    const url = value.trim();
+    if (!url || /[\u0000-\u001f\u007f]/u.test(url)) return false;
+    try { const parsed = new URL(url); return parsed.protocol === 'https:' || parsed.protocol === 'http:'; } catch { return false; }
+  }
+  return false;
+}
+
 export interface BgmSelection { track?: BgmTrack; url?: string; source: 'place' | 'region' | 'mood' | 'none'; mood?: string; place?: string }
 /** Pick music: current place → ancestor regions → library tracks matching the scene mood. */
 export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[] = []): BgmSelection {
@@ -337,14 +373,14 @@ export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[
   const resolve = (value: unknown): { track?: BgmTrack; url?: string } | undefined => {
     if (typeof value !== 'string' || !value) return undefined;
     const track = library.find(t => t.id === value);
-    if (track) return { track, url: track.url };
-    return /^(?:https?:|blob:|data:audio\/|\/)/u.test(value) ? { url: value } : undefined;
+    if (track) return isSafeMediaUrl(track.url, 'audio') ? { track, url: track.url } : undefined;
+    return isSafeMediaUrl(value, 'audio') ? { url: value } : undefined;
   };
   const places = spec.places ? valueAt(state.data, spec.places) as Record<string, any> | undefined : undefined;
   const current = spec.location ? valueAt(state.data, spec.location) : undefined;
   if (places && typeof current === 'string') {
     const seen = new Set<string>();
-    for (let cursor: unknown = current, first = true; typeof cursor === 'string' && !seen.has(cursor) && places[cursor]; first = false) {
+    for (let cursor: unknown = current, first = true; typeof cursor === 'string' && !seen.has(cursor) && Object.hasOwn(places, cursor) && places[cursor]; first = false) {
       seen.add(cursor);
       const hit = resolve(places[cursor]?.[spec.field ?? 'bgm']);
       if (hit) return { ...hit, source: first ? 'place' : 'region', place: cursor };
@@ -353,7 +389,7 @@ export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[
   }
   const mood = spec.mood ? valueAt(state.data, spec.mood) : undefined;
   if (typeof mood === 'string') {
-    const tracks = library.filter(t => t.moods.includes(mood));
+    const tracks = library.filter(t => t.moods.includes(mood) && isSafeMediaUrl(t.url, 'audio'));
     if (tracks.length) {
       // Stable choice per mood, so re-renders do not reshuffle the music.
       let h = 0; for (const c of mood) h = (h * 31 + c.charCodeAt(0)) >>> 0;
@@ -366,7 +402,7 @@ export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[
 export function validateTracks(tracks: unknown): BgmTrack[] {
   if (!Array.isArray(tracks)) fail('BGM_LIBRARY', '曲库必须是数组');
   return tracks.map((t: any) => {
-    if (!t || typeof t.id !== 'string' || !t.id || typeof t.url !== 'string' || !t.url || !Array.isArray(t.moods) || t.moods.some((m: unknown) => typeof m !== 'string')) fail('BGM_LIBRARY', '曲目需要 id、url 与 moods 字符串数组');
-    return { id: t.id, url: t.url, moods: [...t.moods], ...(typeof t.title === 'string' ? { title: t.title } : {}) };
+    if (!t || typeof t.id !== 'string' || !t.id || !isSafeMediaUrl(t.url, 'audio') || !Array.isArray(t.moods) || t.moods.some((m: unknown) => typeof m !== 'string')) fail('BGM_LIBRARY', '曲目需要 id、合法音频 url 与 moods 字符串数组');
+    return { id: t.id, url: t.url.trim(), moods: [...t.moods], ...(typeof t.title === 'string' ? { title: t.title } : {}) };
   });
 }

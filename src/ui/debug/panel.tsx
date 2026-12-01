@@ -42,15 +42,18 @@ function Bound({ host, c, state, defaultPage = 'overview' }: { host: DebugHost; 
   const [page, setPage] = React.useState<Page>(defaultPage);
   const [focus, setFocus] = React.useState<string | undefined>();
   const [busy, setBusy] = React.useState(false);
+  const runningRef = React.useRef(false);
   const [note, setNote] = React.useState<{ text: string; tone?: 'error' } | undefined>();
   const status = c.getStatus();
   const m = React.useMemo(() => new StatusModel(c.core.definition, state, { revealSpoilers: true }), [c, state]);
   const go = (p: Page, f?: string) => { setPage(p); setFocus(f); };
   const run = async (label: string, task: () => Promise<unknown>) => {
+    if (runningRef.current) return false;
+    runningRef.current = true;
     setBusy(true); setNote(undefined);
-    try { await task(); setNote({ text: label + '：完成' }); return true; } catch (error) { setNote({ text: label + '：' + message(error), tone: 'error' }); return false; } finally { setBusy(false); }
+    try { await task(); setNote({ text: label + '：完成' }); return true; } catch (error) { setNote({ text: label + '：' + message(error), tone: 'error' }); return false; } finally { runningRef.current = false; setBusy(false); }
   };
-  const ctx: Ctx = { c, m, state, status, ready: !!status.ready && !status.busy, go, ...(focus ? { focus } : {}), run, busy };
+  const ctx: Ctx = { c, m, state, status, ready: !!status.ready && !status.busy && !status.pendingCount, go, ...(focus ? { focus } : {}), run, busy };
   const body = (id: Page) => (
     <div {...solve('debug-page', { page: id })}>
       {id === 'overview' ? <Overview host={host} /> : id === 'state' ? <StatePage /> : id === 'history' ? <History /> : id === 'console' ? <Console />
@@ -93,8 +96,9 @@ function Overview({ host }: { host: DebugHost }) {
     const r: any[] = await c.validateArchive();
     setChecked({ ok: r.filter(x => x.valid).length, bad: r.filter(x => !x.valid).map(x => ({ head: x.commitId, error: x.message ?? x.code ?? '' })) });
   });
+  const [includeState, setIncludeState] = React.useState(false);
   const exportReport = () => {
-    const report = c.exportDebugReport({ includeState: true });
+    const report = c.exportDebugReport({ includeState });
     const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `solve-report-${Date.now()}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
@@ -151,8 +155,13 @@ function Overview({ host }: { host: DebugHost }) {
           <div><b>校验归档</b><small>逐个核对每个保留版本能否从聊天里完整恢复。只读。</small>
             <K.Button size="sm" disabled={busy} onClick={() => void validate()}>校验</K.Button>
             {checked ? <span {...part('result')} data-tone={checked.bad.length ? 'error' : 'ok'}>{checked.bad.length ? `${checked.bad.length} 个版本有问题：${checked.bad[0]!.error}` : `${checked.ok} 个版本全部通过`}</span> : null}</div>
-          <div><b>导出报告</b><small>下载一份本地 JSON（含状态、历史动作与日志，可能有角色变量值），用于反馈问题。不会自动上传。</small>
-            <K.Button size="sm" onClick={exportReport}>下载</K.Button></div>
+          <div><b>导出报告</b><small>下载一份本地 JSON（含历史动作与日志；可选附带当前状态快照），用于反馈问题。不会自动上传。</small>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--k-fs-xs, 12px)' }}>
+                <input type="checkbox" checked={includeState} onChange={e => setIncludeState(e.target.checked)} /> 含状态快照
+              </label>
+              <K.Button size="sm" onClick={exportReport}>下载</K.Button>
+            </span></div>
           {host.demo ? <div><b>演示：生成下一轮</b><small>模拟模型回复一条带操作块的消息。</small>
             <K.Button size="sm" disabled={busy || !ready} onClick={() => void run('生成下一轮', () => host.demo!.addReply())}>生成</K.Button></div> : null}
           {host.demo ? <div><b>演示：保存失败</b><small>打开后，下一次保存会失败并留下待保存操作，用来看「需要处理」的样子。</small>
@@ -380,15 +389,17 @@ function AdvancedConsole() {
   const [text, setText] = React.useState(() => JSON.stringify(TEMPLATES(focus)[0]!.ops, null, 2));
   const [inputs, setInputs] = React.useState('');
   const [result, setResult] = React.useState<{ feedback: Feedback[]; patch: any[]; base: string } | { error: string } | undefined>();
-  React.useEffect(() => { if (focus) setText(JSON.stringify({ $set: { [focus]: valueAt(state.data, partsOf(focus.replace(/^@[^.]+/u, m2 => '').replace(/^\./u, ''))) ?? '' } }, null, 2)); }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
+  const previewSeq = React.useRef(0);
+  React.useEffect(() => { if (focus) { previewSeq.current++; setText(JSON.stringify({ $set: { [focus]: valueAt(state.data, partsOf(focus.replace(/^@[^.]+/u, m2 => '').replace(/^\./u, ''))) ?? '' } }, null, 2)); setResult(undefined); } }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
   const parse = (): { ops: any; authorInputs?: any } | undefined => {
     try { return { ops: JSON.parse(text), ...(inputs.trim() ? { authorInputs: JSON.parse(inputs) } : {}) }; }
     catch (error) { setResult({ error: 'JSON 格式错误：' + message(error) }); return undefined; }
   };
   const preview = async () => {
+    const seq = ++previewSeq.current;
     const p = parse(); if (!p) return;
-    try { const r = await c.preview(p.ops, p.authorInputs); setResult({ feedback: r.feedback, patch: r.dataPatch, base: r.baseHeadId }); }
-    catch (error) { setResult({ error: message(error) }); }
+    try { const r = await c.preview(p.ops, p.authorInputs); if (seq === previewSeq.current) setResult({ feedback: r.feedback, patch: r.dataPatch, base: r.baseHeadId }); }
+    catch (error) { if (seq === previewSeq.current) setResult({ error: message(error) }); }
   };
   const submit = async () => {
     const p = parse(); if (!p || !result || 'error' in result) return;
@@ -400,10 +411,10 @@ function AdvancedConsole() {
   return (
     <>
       <p {...part('intro')}>写一批操作，先<b>预演</b>（只计算，不写聊天），确认结果再<b>提交</b>：作为玩家动作存进第 {floor?.index ?? '—'} 楼，可在历史里看到、可撤销。路径可以用 <code>@实体ID.字段</code>。</p>
-      <div {...solve('debug-templates')}>{TEMPLATES(focus).map(t => <button key={t.label} type="button" onClick={() => { setText(JSON.stringify(t.ops, null, 2)); setResult(undefined); }}>{t.label}</button>)}</div>
-      <textarea {...solve('debug-editor')} value={text} spellCheck={false} aria-label="操作 JSON" onChange={e => { setText(e.target.value); setResult(undefined); }} rows={9} />
+      <div {...solve('debug-templates')}>{TEMPLATES(focus).map(t => <button key={t.label} type="button" onClick={() => { previewSeq.current++; setText(JSON.stringify(t.ops, null, 2)); setResult(undefined); }}>{t.label}</button>)}</div>
+      <textarea {...solve('debug-editor')} value={text} spellCheck={false} aria-label="操作 JSON" onChange={e => { previewSeq.current++; setText(e.target.value); setResult(undefined); }} rows={9} />
       <details {...solve('debug-inputs')}><summary>作者输入（authorInputs，可选）</summary>
-        <textarea {...solve('debug-editor')} value={inputs} spellCheck={false} aria-label="作者输入 JSON" placeholder='{"narrate": "下一轮告诉模型的一句话"}' onChange={e => { setInputs(e.target.value); setResult(undefined); }} rows={3} />
+        <textarea {...solve('debug-editor')} value={inputs} spellCheck={false} aria-label="作者输入 JSON" placeholder='{"narrate": "下一轮告诉模型的一句话"}' onChange={e => { previewSeq.current++; setInputs(e.target.value); setResult(undefined); }} rows={3} />
       </details>
       <div {...solve('debug-bar')}>
         <K.Button size="sm" onClick={() => void preview()}>预演</K.Button>

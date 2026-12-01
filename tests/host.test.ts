@@ -70,9 +70,11 @@ test('新Swipe继承旧extra时分配独立身份，不把旧指针当新历史'
   assert.equal(await adapter.selectedHead(b), undefined);
   assert.throws(() => adapter.assertCurrent(binding), /不属于|切换/u);
 });
-test('群聊不执行、正文手改要求Replay', async () => {
+test('群聊不执行、仅改剧情正文免重放、改动操作块要求Replay', async () => {
   const { ctx, adapter, binding } = await hostFixture();
-  ctx.chat[0]!.mes = '修改旧指令';
+  ctx.chat[0]!.mes = '仅修改剧情正文';
+  assert.ok(await adapter.selectedHead(binding));
+  ctx.chat[0]!.mes = '修改指令。<solve_operate>{"$inc":{"@alice.hp":-10}}</solve_operate>';
   await assert.rejects(adapter.selectedHead(binding), /重放/u);
   ctx.groupId = 'group'; assert.throws(() => adapter.binding(), /单角色/u);
 });

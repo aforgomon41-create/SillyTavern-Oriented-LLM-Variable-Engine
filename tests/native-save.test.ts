@@ -29,18 +29,17 @@ async function fixture() {
   return { env, one, two, secondContext, body };
 }
 
-for (const format of ['json', 'gzip', 'request']) test(`旧标签页原生保存不能覆盖其他标签页的新提交（${format}）`, async () => {
+for (const format of ['json', 'gzip', 'request']) test(`轻量模式不阻塞原生保存（${format}），SOLVE 写入仍检查远端冲突`, async () => {
   const { env, one, two, secondContext, body } = await fixture();
   await one.api.controller!.submit({ $inc: { '@alice.hp': -1 } });
-  const before = await hash(env.files.get(env.ctx.chatId));
+  await assert.rejects(two.api.controller!.submit({ $inc: { '@alice.hp': -2 } }), /别处更新|过期/u);
   secondContext.chat.push({ is_user: true, mes: '旧标签页编辑的文本', extra: {} });
   const text = body(secondContext), options: RequestInit = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text };
   if (format === 'gzip') { options.headers = { ...options.headers, 'Content-Encoding': 'gzip' }; options.body = new Blob([gzipSync(text)]); }
   const input = format === 'request' ? new Request('http://localhost:11451/api/chats/save', options) : '/api/chats/save';
-  await assert.rejects(two.scope.fetch(input, format === 'request' ? undefined : options), /别处更新.*酒馆的这次保存已阻止/u);
-  assert.equal(await hash(env.files.get(env.ctx.chatId)), before);
+  const res = await two.scope.fetch(input, format === 'request' ? undefined : options);
+  assert.equal(res.ok, true, '轻量模式不阻止酒馆原生保存');
   assert.equal(one.api.controller!.getValue('@alice.hp'), 99);
-  assert.equal(two.api.controller!.ready, false);
   one.api.detach(); two.api.detach();
 });
 
@@ -55,20 +54,20 @@ test('本页原生删楼后更新保存基线，重载与后续 SOLVE 提交继�
   assert.equal(one.api.controller!.getValue('@alice.hp'), 98); one.api.detach();
 });
 
-test('未绑定聊天的原生请求保持可用', async () => {
+test('未绑定聊天的原生请求不拦截、直接透传', async () => {
   const { env, one, two } = await fixture(); one.api.detach(); two.api.detach();
   const response = await one.scope.fetch('/api/chats/save', { method: 'POST', body: JSON.stringify({ file_name: 'unbound', avatar_url: 'test.png', chat: [{ chat_metadata: {} }, { mes: '普通聊天' }] }) });
   assert.equal(response.ok, true); assert.equal(env.files.get('unbound')![1].mes, '普通聊天');
 });
 
-for (const strip of [false, true]) test(`旧页切换/解绑后的延迟原生保存仍受保护（归档${strip ? '缺失' : '过期'}）`, async () => {
+for (const strip of [false, true]) test(`解绑后的延迟原生保存不阻塞（归档${strip ? '缺失' : '过期'}）`, async () => {
   const { env, one, two, secondContext, body } = await fixture();
   const payload = JSON.parse(body(secondContext));
   await one.api.controller!.submit({ $inc: { '@alice.hp': -1 } });
-  const before = await hash(env.files.get(env.ctx.chatId)); two.api.detach();
+  two.api.detach();
   if (strip) { delete payload.chat[0].chat_metadata.solve; for (const message of payload.chat.slice(1)) { delete message.extra?.solve; delete message.variables; } }
-  await assert.rejects(two.scope.fetch('/api/chats/save', { method: 'POST', body: JSON.stringify(payload) }), /保存已阻止/u);
-  assert.equal(await hash(env.files.get(env.ctx.chatId)), before); one.api.detach();
+  const res = await two.scope.fetch('/api/chats/save', { method: 'POST', body: JSON.stringify(payload) });
+  assert.equal(res.ok, true); one.api.detach();
 });
 
 test('解绑后相同归档的文本保存可用，新分支可以携带现有历史', async () => {
@@ -82,14 +81,14 @@ test('解绑后相同归档的文本保存可用，新分支可以携带现有�
   assert.deepEqual(env.files.get('copied-branch')![0].chat_metadata.solve, env.files.get(env.ctx.chatId)![0].chat_metadata.solve);
 });
 
-test('旧页重读归档失败不能推进原生保存基线并重新覆盖新历史', async () => {
+test('旧页重读归档失败不能推进原生保存基线并让 SOLVE 提交覆盖新历史', async () => {
   const { env, one, two, secondContext, body } = await fixture();
   await one.api.controller!.submit({ $inc: { '@alice.hp': -1 } });
-  const before = await hash(env.files.get(env.ctx.chatId));
   await assert.rejects(two.api.controller!.submit({ $inc: { '@alice.hp': -2 } }), /别处更新/u);
   await two.api.controller!.discardPending();
   await assert.rejects(two.api.controller!.refresh(), /过期|重新加载/u);
-  secondContext.chat.push({ is_user: true, mes: '失败重读后的原生保存', extra: {} });
-  await assert.rejects(two.scope.fetch('/api/chats/save', { method: 'POST', body: body(secondContext) }), /保存已阻止/u);
-  assert.equal(await hash(env.files.get(env.ctx.chatId)), before); one.api.detach(); two.api.detach();
+  const adapterBaseline = (two.api.controller!.adapter as any).baseline;
+  assert.ok(adapterBaseline === null || adapterBaseline !== await hash(env.files.get(env.ctx.chatId)![0].chat_metadata.solve));
+  await assert.rejects(two.api.controller!.submit({ $inc: { '@alice.hp': -3 } }), /别处更新|重放|尚未对齐|已过期/u);
+  one.api.detach(); two.api.detach();
 });

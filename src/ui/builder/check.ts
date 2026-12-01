@@ -4,9 +4,10 @@
  */
 import { compileStructure, type FieldNode, type StructureDescription } from '../../structure.js';
 import { compile } from '../../schema.js';
+import { isSafeMediaUrl } from '../../features.js';
 import { SolveCore } from '../../engine.js';
 import type { CompiledDefinition } from '../../types.js';
-import { addrKey, childrenOf, rootNode, type Addr } from './draft.js';
+import { addrKey, childrenOf, nodeAt, rootNode, type Addr } from './draft.js';
 
 export interface Issue { level: 'error' | 'warning'; code: string; message: string; addr?: Addr; where?: string }
 export interface CheckResult {
@@ -41,7 +42,15 @@ export async function checkStructure(draft: StructureDescription, published: Str
   }
   // Lints.
   const modules = draft.modules ?? {}, used = new Set<string>();
-  const display = JSON.stringify(draft.display ?? {});
+  const layoutPaths = new Set<string>();
+  const collectStrings = (v: unknown) => {
+    if (typeof v === 'string') layoutPaths.add(v);
+    else if (Array.isArray(v)) v.forEach(collectStrings);
+    else if (v && typeof v === 'object') Object.values(v).forEach(collectStrings);
+  };
+  collectStrings((draft.display as Record<string, unknown> | undefined)?.layout);
+  collectStrings((draft.display as Record<string, unknown> | undefined)?.overview);
+  const inLayout = (path: string) => [...layoutPaths].some(s => s === path || s.startsWith(path + '.'));
   const walk = (node: FieldNode, addr: Addr) => {
     for (const [key, child] of childrenOf(node)) {
       const a = [...addr, key], path = addrKey(a);
@@ -52,7 +61,7 @@ export async function checkStructure(draft: StructureDescription, published: Str
       if ((child.type === 'ref' || child.type === 'refs') && !child.to) issues.push({ level: 'warning', code: 'REF_ANY', message: '没有限定指向哪类实体，任何实体都能填', addr: a });
       if (child.type === 'array' && !child.list && child.of?.type !== 'int' && child.of?.type !== 'number') issues.push({ level: 'warning', code: 'NO_LIST', message: '会变长的列表没有设上限，模型可能一直往里加', addr: a });
       if (child.type === 'record' && !child.entity && !child.keys && !child.list) issues.push({ level: 'warning', code: 'NO_LIST', message: '按名字的字典没有设上限', addr: a });
-      if (addr.length === 0 && !display.includes(`"${path}`) && !display.includes(`${path}.`)) issues.push({ level: 'warning', code: 'NOT_IN_LAYOUT', message: '没放进状态栏布局，会显示在「其他」里', addr: a });
+      if (addr.length === 0 && !inLayout(path)) issues.push({ level: 'warning', code: 'NOT_IN_LAYOUT', message: '没放进状态栏布局，会显示在「其他」里', addr: a });
       walk(child, a);
     }
   };
@@ -62,6 +71,30 @@ export async function checkStructure(draft: StructureDescription, published: Str
     if (!used.has(name) && !parents.has(name)) issues.push({ level: 'warning', code: 'MODULE_UNUSED', message: `模块「${m.label ?? name}」没有字段，也没有下级模块`, where: '模块' });
     if (m.parent && !modules[m.parent]) issues.push({ level: 'error', code: 'MODULE_PARENT', message: `模块「${m.label ?? name}」的上级 ${m.parent} 不存在`, where: '模块' });
     if (m.exclusive && !draft.groups?.[m.exclusive]) issues.push({ level: 'warning', code: 'GROUP_LABEL', message: `互斥组 ${m.exclusive} 没有显示名`, where: '模块' });
+  }
+  const templates = (draft as Record<string, any>).templates as Record<string, any> | undefined;
+  if (templates && typeof templates === 'object') {
+    for (const [tid, tpl] of Object.entries(templates)) {
+      if (!tpl || typeof tpl !== 'object' || (!tpl.data && !tpl.fields && !Object.keys(tpl).length)) {
+        issues.push({ level: 'warning', code: 'TEMPLATE_EMPTY', message: `模板「${tid}」没有有效默认数据`, where: '模板' });
+      }
+    }
+  }
+  const prefabs = (draft as Record<string, any>).prefabs as Record<string, any> | undefined;
+  if (prefabs && typeof prefabs === 'object') {
+    for (const [pid, spec] of Object.entries(prefabs)) {
+      const col = typeof spec?.collection === 'string' ? spec.collection : undefined;
+      if (col && !nodeAt(draft, col.split('.'))) {
+        issues.push({ level: 'warning', code: 'PREFAB_COLLECTION', message: `预制实体「${pid}」指定的集合 ${col} 不存在`, where: '预制实体' });
+      }
+    }
+  }
+  if (draft.bgm?.library) {
+    for (const track of draft.bgm.library) {
+      if (!isSafeMediaUrl(track.url, 'audio')) {
+        issues.push({ level: 'warning', code: 'BGM_URL', message: `曲目「${track.title ?? track.id}」的音频链接不安全或格式无效`, where: '音乐' });
+      }
+    }
   }
   // Impact against the published version.
   const before = await fingerprintOf(published);
@@ -80,11 +113,15 @@ export function worldEntries(d: StructureDescription, size = 30000): { comment: 
 }
 /** A script to paste after SOLVE is loaded (card script / dynamic import). */
 export function scriptFor(d: StructureDescription): string {
-  return `// SOLVE 数据结构：${d.label ?? d.id}（${d.id}@${d.version}），由 SOLVE 结构制作页生成。
+  const safeComment = (s: unknown) => String(s ?? '').replace(/[\r\n\u2028\u2029]/gu, ' ').replace(/<\//gu, '<\\/');
+  const safeJson = JSON.stringify(d, null, 2).replace(/</gu, '\\u003c').replace(/\u2028/gu, '\\u2028').replace(/\u2029/gu, '\\u2029');
+  return `// SOLVE 数据结构：${safeComment(d.label ?? d.id)}（${safeComment(d.id)}@${safeComment(d.version)}），由 SOLVE 结构制作页生成。
 // 用法：放在加载 SOLVE 之后（卡内单文件之后，或动态 Import 的 install() 之后）。
 // 修改字段、模块或约束后请提高版本号：已有聊天继续用旧版本，新聊天用新版本。
-const STRUCTURE = ${JSON.stringify(d, null, 2)};
-const host = window.parent.SillyTavern.getContext();
-await SOLVE.register(SOLVE.compileStructure(STRUCTURE), { characters: [host.characters[host.characterId].avatar] });
+const STRUCTURE = ${safeJson};
+const host = window.parent?.SillyTavern?.getContext?.() ?? window.SillyTavern?.getContext?.();
+const avatar = host?.characters?.[String(host?.characterId ?? '')]?.avatar;
+if (!avatar) throw new Error('未找到当前角色卡');
+await SOLVE.register(SOLVE.compileStructure(STRUCTURE), { characters: [avatar] });
 `;
 }

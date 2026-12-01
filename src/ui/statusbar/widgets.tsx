@@ -2,6 +2,8 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { useKit } from '../kit.js';
+import { PortalContext } from '../kit-solve/index.js';
+import { isSafeHttpOrMediaUrl } from '../../features.js';
 
 export const solve = (name: string, extra: Record<string, string | undefined> = {}) => ({ 'data-solve': name, ...Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined).map(([k, v]) => ['data-' + k, v])) });
 export const part = (name: string) => ({ 'data-solve-part': name });
@@ -108,7 +110,9 @@ export function Mono({ name, src }: { name: string; src?: unknown }) {
   React.useEffect(() => setBad(false), [src]);
   if (typeof src !== 'string' || !src || bad) return <>{[...name][0]}</>;
   const crop = parseCrop(src);
-  const img = <img src={crop?.url ?? src} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" draggable={false} onError={() => setBad(true)}
+  const url = crop?.url ?? src;
+  if (!isSafeHttpOrMediaUrl(url, 'image')) return <>{[...name][0]}</>;
+  const img = <img src={url} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" draggable={false} onError={() => setBad(true)}
     style={crop ? { position: 'absolute', maxWidth: 'none', objectFit: 'fill', width: `${10000 / crop.w}%`, height: `${10000 / crop.h}%`, left: `${-crop.x * 100 / crop.w}%`, top: `${-crop.y * 100 / crop.h}%` } : undefined} />;
   return crop ? <span {...solve('crop')}>{img}</span> : img;
 }
@@ -122,8 +126,8 @@ export function Art({ src, alt, variant }: { src: string; alt: string; variant: 
   const [open, setOpen] = React.useState(false);
   const ref = React.useRef<HTMLButtonElement>(null);
   React.useEffect(() => setState('loading'), [src]);
-  if (state === 'bad') return null;
   const url = uncropped(src);
+  if (state === 'bad' || !isSafeHttpOrMediaUrl(url, 'image')) return null;
   return (
     <>
       <button ref={ref} type="button" {...solve('art', { variant, state })} onClick={() => setOpen(true)} aria-label={`查看${alt}的大图`} title="点击查看大图">
@@ -134,14 +138,16 @@ export function Art({ src, alt, variant }: { src: string; alt: string; variant: 
   );
 }
 function Lightbox({ src, alt, anchor, onClose }: { src: string; alt: string; anchor: React.RefObject<HTMLElement | null>; onClose: () => void }) {
-  // Portal to the root (the panel may be transformed, which would trap position: fixed).
+  // Portal to the overlay portal (the panel may be transformed, which would trap position: fixed).
+  const portal = React.useContext(PortalContext);
   const root = anchor.current?.getRootNode();
-  const host = root instanceof ShadowRoot ? root : document.body;
+  const host = portal ?? (root instanceof ShadowRoot ? root : document.body);
   React.useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
     window.addEventListener('keydown', key, true);
     return () => window.removeEventListener('keydown', key, true);
   }, [onClose]);
+  if (!isSafeHttpOrMediaUrl(src, 'image')) return null;
   return createPortal(
     // The panel is a modal layer: it turns pointer events off outside itself and closes on outside presses.
     // Take pointer events back, and keep presses here from reaching the panel's outside-press handler.

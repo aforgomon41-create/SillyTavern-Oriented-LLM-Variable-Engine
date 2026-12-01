@@ -35,7 +35,9 @@ export function writeMessageVariableViews(messages: HostMessage[], archive: Arch
   const orphans = Object.values(archive.commits).filter(record => !owners.has(headKey(record.binding)));
   let carriedOrphans = false;
   for (const message of messages) {
-    if (message.is_user || message.is_system || !message.extra?.solve?.messageId) continue;
+    if (message.is_user || message.is_system) continue;
+    const hasSolve = Boolean(message.extra?.solve?.messageId || message.swipe_info?.some(info => info?.extra?.solve?.messageId));
+    if (!hasSolve) continue;
     const slots = variableSlots(message), selected = message.swipe_id ?? 0;
     for (let index = 0; index < slots.length; index++) {
       const saved: SwipeArchive | undefined = index === selected ? message.extra?.solve : message.swipe_info?.[index]?.extra?.solve;

@@ -41,7 +41,13 @@ export class SolveSessionManager {
   get controller(): SillyTavernController | undefined { return this.active; }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private notify(): void { for (const listener of this.listeners) { try { listener(); } catch { /* observer only */ } } }
-  getStatus() { return { chatId: this.context().chatId, phase: this.phase, reason: this.reason, registered: [...this.registrations.values(), ...this.worldRegistrations.values()].map(r => ({ id: r.definition.id, version: r.definition.version, fingerprint: r.definition.fingerprint, characters: [...r.characters] })), controller: this.active?.getStatus() }; }
+  getStatus() {
+    let chatId: string | undefined;
+    try { chatId = this.context().chatId; } catch { chatId = undefined; }
+    let ctrlStatus: ReturnType<SillyTavernController['getStatus']> | undefined;
+    try { ctrlStatus = this.active?.getStatus(); } catch { ctrlStatus = undefined; }
+    return { chatId, phase: this.phase, reason: this.reason, registered: [...this.registrations.values(), ...this.worldRegistrations.values()].map(r => ({ id: r.definition.id, version: r.definition.version, fingerprint: r.definition.fingerprint, characters: [...r.characters] })), controller: ctrlStatus };
+  }
   private start(): void {
     if (this.disposeEvents) return;
     const ctx = this.context(), source = ctx.eventSource, event = ctx.eventTypes?.CHAT_CHANGED;
@@ -54,7 +60,7 @@ export class SolveSessionManager {
       const worldSaved = () => {
         const pending = this.task;
         return pending.then(() => {
-          if (this.task === pending && this.phase === 'error' && this.worldRegistrations.size && !this.context().chatMetadata.solve)
+          if (this.disposeEvents && this.task === pending && this.phase === 'error' && this.worldRegistrations.size && !this.context().chatMetadata.solve)
             return this.reconcile();
         });
       };
@@ -106,7 +112,7 @@ export class SolveSessionManager {
           // may take it over, but only if the whole history replays identically under it (checked in the controller).
           const candidates = [...this.registrations.values()].filter(r => r.characters.includes(avatar)).sort((a, b) => b.priority - a.priority);
           const top = candidates.filter(r => r.priority === candidates[0]?.priority);
-          const refused = top[0] && this.adoptRefused.get(`${ctx.chatId}|${fingerprint}|${top[0].definition.fingerprint}`);
+          const refused = top[0] && this.adoptRefused.get(`${ctx.chatId}|${avatar}|${fingerprint}|${top[0].definition.fingerprint}`);
           if (refused) { this.detachActive(); this.phase = 'error'; this.reason = refused; this.notify(); return Promise.resolve(); }
           if (top.length && new Set(top.map(r => r.definition.fingerprint)).size === 1) { registration = top[0]; adopt = true; }
         }
@@ -126,8 +132,8 @@ export class SolveSessionManager {
         else registration = chosen;
       }
       if (worldRegistration) {
-        if (!reload && this.active?.boundChatId === ctx.chatId && this.activeWorldRegistration === worldRegistration
-          || this.loadingChatId === ctx.chatId && this.loadingWorldRegistration === worldRegistration) return this.task;
+        if ((!reload && this.active?.boundChatId === ctx.chatId && this.activeWorldRegistration === worldRegistration)
+          || (this.loadingChatId === ctx.chatId && this.loadingWorldRegistration === worldRegistration)) return this.task;
         const source = worldRegistration;
         return this.switchTo(async (context, signal) => ({ ...source,
           definition: await prepareWorldInfoDefinition(source.definition, context, source.selection, this.fetcher, signal) }), source);
@@ -139,8 +145,8 @@ export class SolveSessionManager {
           : '当前聊天的原定义尚未注册，不能用其他版本替代' : '当前角色尚未绑定 SOLVE 定义';
         this.notify(); return Promise.resolve();
       }
-      if (!reload && this.active?.boundChatId === ctx.chatId && this.activeRegistration === registration
-        || this.loadingChatId === ctx.chatId && this.loadingRegistration === registration) return this.task;
+      if ((!reload && this.active?.boundChatId === ctx.chatId && this.activeRegistration === registration)
+        || (this.loadingChatId === ctx.chatId && this.loadingRegistration === registration)) return this.task;
       return this.switchTo(registration, undefined, adopt);
     } catch (error) { this.setError(error); return Promise.resolve(); }
   }
@@ -170,9 +176,15 @@ export class SolveSessionManager {
         controller?.dispose();
         // A refused takeover is not retried on every chat event (it replays the whole history).
         if (adopt && typeof input !== 'function' && describeError(error).code === 'DEFINITION_MISMATCH') {
-          const archived = this.context().chatMetadata.solve?.definitionHash;
-          this.adoptRefused.set(`${chatId}|${archived}|${input.definition.fingerprint}`, `这个聊天是用另一版结构开的，不能换用当前结构继续：${describeError(error).message}`);
-          if (epoch === this.epoch) { this.detachActive(); this.phase = 'error'; this.reason = this.adoptRefused.get(`${chatId}|${archived}|${input.definition.fingerprint}`)!; this.journal.add('error', 'ADOPT_REFUSED', this.reason); this.notify(); }
+          if (epoch === this.epoch) {
+            const ctx = this.context();
+            const avatar = (ctx.characters as Record<string, any>)[String(ctx.characterId)]?.avatar;
+            const archived = ctx.chatMetadata.solve?.definitionHash;
+            const refuseKey = `${chatId}|${avatar}|${archived}|${input.definition.fingerprint}`;
+            const msg = `这个聊天是用另一版结构开的，不能换用当前结构继续：${describeError(error).message}`;
+            this.adoptRefused.set(refuseKey, msg);
+            this.detachActive(); this.phase = 'error'; this.reason = msg; this.journal.add('error', 'ADOPT_REFUSED', msg); this.notify();
+          }
           return;
         }
         if (epoch === this.epoch) this.setError(error);

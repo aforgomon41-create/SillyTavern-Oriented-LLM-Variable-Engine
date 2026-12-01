@@ -5,7 +5,7 @@
 import * as React from 'react';
 import { arrayMove } from '@dnd-kit/sortable';
 import { useKit } from '../kit.js';
-import { selectBgm } from '../../features.js';
+import { isSafeMediaUrl, selectBgm } from '../../features.js';
 import type { BgmSpec, BgmTrack, LogicalState } from '../../types.js';
 import type { StructureDescription } from '../../structure.js';
 import { nodeAt, KEY_RE } from './draft.js';
@@ -22,6 +22,7 @@ function usePlayer() {
   const toggle = (id: string, url: string) => {
     if (playing === id) { audio.current?.pause(); setPlaying(undefined); return; }
     audio.current?.pause();
+    if (!isSafeMediaUrl(url, 'audio')) { setPlaying(undefined); return; }
     const a = new Audio(url); a.volume = 0.6; audio.current = a;
     a.onended = () => setPlaying(undefined); a.onerror = () => setPlaying(undefined);
     void a.play().then(() => setPlaying(id), () => setPlaying(undefined));
@@ -69,7 +70,7 @@ export function MusicPage() {
               </div>
               <div {...part('grid')}>
                 <Field label="ID"><TextInput label="ID" mono value={t.id} validate={v => !KEY_RE.test(v) ? '英文字母、数字、下划线' : lib.some((x, j) => j !== i && x.id === v) ? '重复' : undefined} onCommit={v => setTrack(i, { id: v })} /></Field>
-                <Field label="链接"><TextInput label="链接" mono value={t.url} validate={v => /^(?:https?:|\/)/u.test(v.trim()) ? undefined : '需要 http(s) 链接'} onCommit={v => setTrack(i, { url: v.trim() })} /></Field>
+                <Field label="链接"><TextInput label="链接" mono value={t.url} validate={v => isSafeMediaUrl(v.trim(), 'audio') ? undefined : '需要安全的 http(s) / blob / data:audio 链接'} onCommit={v => setTrack(i, { url: v.trim() })} /></Field>
               </div>
               <div {...solve('builder-chips')} role="group" aria-label={`「${t.title ?? t.id}」的情绪`}>
                 {moods.map(m => <button type="button" key={m} aria-pressed={t.moods.includes(m)} onClick={() => setTrack(i, { moods: t.moods.includes(m) ? t.moods.filter(x => x !== m) : [...t.moods, m] })}>{m}</button>)}

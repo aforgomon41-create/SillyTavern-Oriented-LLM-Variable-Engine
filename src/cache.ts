@@ -18,6 +18,7 @@ export class IndexedDbCache {
   private history = new VerifiedHistory();
   private db?: IDBDatabase;
   private opening?: Promise<void>;
+  private openEpoch = 0;
   readonly limits: Readonly<Required<CacheLimits>>;
   lastRestoreSource: 'snapshot' | 'archive' = 'archive';
   constructor(private factory: IDBFactory = indexedDB, private name = 'solve-cache-v05', limits: CacheLimits = {}) {
@@ -28,6 +29,7 @@ export class IndexedDbCache {
   async open(): Promise<void> {
     if (this.db) return;
     if (this.opening) return this.opening;
+    const epoch = this.openEpoch;
     this.opening = (async () => {
       const r = this.factory.open(this.name, 2);
       r.onupgradeneeded = () => {
@@ -35,12 +37,14 @@ export class IndexedDbCache {
         // Legacy snapshots have no size/recency metadata. Only rebuild these; preserve drafts.
         r.transaction!.objectStore('snapshots').clear();
       };
-      this.db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const opened = await new Promise<IDBDatabase>((resolve, reject) => {
         let blocked = false;
         r.onerror = () => reject(r.error);
         r.onblocked = () => { blocked = true; reject(new Error('旧标签页占用缓存，请刷新旧标签页后重试；聊天归档仍可恢复')); };
         r.onsuccess = () => { if (blocked) r.result.close(); else resolve(r.result); };
       });
+      if (epoch !== this.openEpoch) { opened.close(); return; }
+      this.db = opened;
       this.db.onversionchange = () => this.close();
     })();
     try { await this.opening; } finally { this.opening = undefined; }
@@ -62,10 +66,16 @@ export class IndexedDbCache {
     return this.transaction(store, mode, tx => request(operation(tx.objectStore(store))));
   }
   private enforce(tx: IDBTransaction, rows: SnapshotMetadata[]): void {
-    rows.sort((a, b) => b.usedAt - a.usedAt || a.key.localeCompare(b.key));
+    const valid: SnapshotMetadata[] = [];
+    for (const row of rows) {
+      if (!row || typeof row.key !== 'string' || typeof row.sessionId !== 'string' || typeof row.bytes !== 'number' || !Number.isFinite(row.bytes) || row.bytes < 0) {
+        if (typeof row?.key === 'string') { tx.objectStore('snapshots').delete(row.key); tx.objectStore('snapshotMetadata').delete(row.key); }
+      } else valid.push(row);
+    }
+    valid.sort((a, b) => (Number.isFinite(b.usedAt) ? b.usedAt : 0) - (Number.isFinite(a.usedAt) ? a.usedAt : 0) || a.key.localeCompare(b.key));
     let count = 0, bytes = 0;
     const sessions = new Map<string, number>();
-    for (const row of rows) {
+    for (const row of valid) {
       const sessionCount = sessions.get(row.sessionId) ?? 0;
       if (count >= this.limits.maxSnapshots || sessionCount >= this.limits.maxSnapshotsPerSession || bytes + row.bytes > this.limits.maxBytes) {
         tx.objectStore('snapshots').delete(row.key); tx.objectStore('snapshotMetadata').delete(row.key);
@@ -127,7 +137,7 @@ export class IndexedDbCache {
   async getStats(): Promise<CacheStats> {
     return this.transaction(['snapshotMetadata', 'pending'], 'readonly', async tx => {
       const [rows, pendingSessions] = await Promise.all([request<SnapshotMetadata[]>(tx.objectStore('snapshotMetadata').getAll()), request(tx.objectStore('pending').count())]);
-      return { snapshots: rows.length, estimatedBytes: rows.reduce((sum, row) => sum + row.bytes, 0), pendingSessions, limits: { ...this.limits } };
+      return { snapshots: rows.length, estimatedBytes: rows.reduce((sum, row) => sum + (Number.isFinite(row?.bytes) ? row.bytes : 0), 0), pendingSessions, limits: { ...this.limits } };
     });
   }
   async clearSnapshots(): Promise<void> {
@@ -137,5 +147,5 @@ export class IndexedDbCache {
   async clear(): Promise<void> {
     await this.transaction([...snapshotStores, 'pending'], 'readwrite', async tx => { await Promise.all([...snapshotStores, 'pending'].map(store => request(tx.objectStore(store).clear()))); });
   }
-  close(): void { this.db?.close(); this.db = undefined; this.history.clear(); }
+  close(): void { this.openEpoch++; this.db?.close(); this.db = undefined; this.history.clear(); }
 }
