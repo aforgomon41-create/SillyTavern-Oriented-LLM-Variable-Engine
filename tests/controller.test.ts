@@ -36,7 +36,8 @@ test('宿主先切聊天再渲染再发事件时，就绪探测和格式化钩�
   const c = await attachSillyTavern(env.def, () => { if (stale) throw new Error('绑定期间聊天已切换'); return env.ctx; }, { cache: false }, env.fetcher);
   try {
     stale = true; assert.equal(c.ready, false);
-    const text = '正文<solve_operate>{}</solve_operate>'; assert.equal(env.hooks[0]!(text), text);
+    // Display only: blocks stay hidden whatever the binding is doing (and the hook never throws).
+    const text = '正文<solve_operate>{}</solve_operate>'; assert.equal(env.hooks[0]!(text), '正文');
     await assert.rejects(c.submit({}), /绑定期间聊天已切换/u);
   } finally { stale = false; c.dispose(); }
 });
@@ -74,6 +75,14 @@ test('操作模型使用独立请求，写回指令后执行，可超时释放�
   slow.ctx.chat.push({ mes: '剧情。', extra: {} });
   await assert.rejects(slow.controller.processMessage(1), /超时/u);
   assert.equal(slow.controller.busy, false); slow.controller.dispose();
+});
+test('独立请求：回复里已经有操作块（生成过或手写）时直接用，不再请求操作模型', async () => {
+  let calls = 0;
+  const { controller, addReply } = await setup({ mode: 'out-of-band', operatorRequest: async () => { calls++; return '{"$inc":{"@alice.hp":-50}}'; } });
+  const index = addReply('{"$inc":{"@alice.hp":-15}}'); await controller.processMessage(index);
+  assert.equal(calls, 0); assert.equal(controller.getValue('@alice.hp'), 85);
+  await controller.replayFrom(index); assert.equal(calls, 0); assert.equal(controller.getValue('@alice.hp'), 85);
+  controller.dispose();
 });
 test('操作模型迟到响应在切聊天后不写入', async () => {
   let finish!: (text: string) => void;

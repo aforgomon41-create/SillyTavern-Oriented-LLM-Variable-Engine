@@ -8,16 +8,19 @@
  */
 import * as React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { KitProvider, useKit } from '../ui/kit.js';
+import { KitProvider } from '../ui/kit.js';
 import { PortalContext, solveKit } from '../ui/kit-solve/index.js';
 import { StatusBar, type BgmView, type Mode } from '../ui/statusbar/views.js';
 import { StatusModel } from '../ui/statusbar/model.js';
 import type { Interact } from '../ui/statusbar/interact.js';
-import { SettingsBody, type LocalPrefs, type SettingsHost } from '../ui/statusbar/settings.js';
-import { UPDATE_DEFAULTS, type UpdateHost, type UpdatePrefs } from '../ui/statusbar/update.js';
-import { AskDefaultDialog, detectFrameworks, FRAMEWORK_NAME, GATE_DEFAULTS, OffLauncher, OtherFrameworkDialog, OwnStructureNotice, type CardSnapshot, type ChatGateState, type Detection, type GatePrefs, type StructureHost } from '../ui/statusbar/gate.js';
+import type { LocalPrefs, MusicHost, MusicTrack, SettingsHost } from '../ui/statusbar/settings.js';
+import { UPDATE_DEFAULTS, type UpdateHost, type UpdatePrefs, type UpdateRun } from '../ui/statusbar/update.js';
+import { listOperatorModels, migrateApi, PREFS_REV, testOperator } from './operator.js';
+import { type GatePrefs, type StructureHost } from '../ui/statusbar/gate.js';
+import { GATE, GateLayer, OPEN_GATE, gatePrefs as readGatePrefs } from './gate.js';
+import { PRESETS_EVENT, applyPreset, deletePreset, lastSettings, listPresets, recordLast, savePreset } from './presets.js';
 import type { BgmStatus } from './bgm.js';
-import type { BgmTrack, Batch, CompiledDefinition, Definition, LogicalState } from '../types.js';
+import type { BgmTrack, Batch, CompiledDefinition, LogicalState } from '../types.js';
 import tokensCss from '../ui/kit-solve/tokens.css';
 import kitCss from '../ui/kit-solve/kit.css';
 import statusCss from '../ui/statusbar/statusbar.css';
@@ -29,18 +32,17 @@ import { DebugPanel } from '../ui/debug/panel.js';
 import type { DebugHost } from '../ui/debug/shared.js';
 import { StructureBuilder, type BuilderHost } from '../ui/builder/builder.js';
 import { officialStructure } from '../official/structure.js';
-import { compileStructure } from '../structure.js';
 import { VERSION } from '../version.js';
 import { UPDATE_PREFS, detectCardMacros, injectTexts, type InjectionReport } from './inject.js';
-import { readWorldInfoSelection } from './world-info.js';
 import type { InjectKey } from '../ui/statusbar/inject.js';
 import { ImageGenContext, imageFields, imageSpec, type ImageGenView } from '../ui/statusbar/imagegen.js';
 import { IMAGE_DEFAULTS, IMAGE_PREFS, ImageService, PLUGIN_LABELS, type ImagePrefs } from './images.js';
 import { dormant } from '../schema.js';
+import { BUTTONS, BUTTONS_EVENT, BUTTON_PREFS, buttonPrefs, installButtons, shown as buttonShown, type ButtonPrefs } from './buttons.js';
 
 const PREFS = 'solve.statusbar.prefs.v1';
 const UPDATE = UPDATE_PREFS;
-export const GATE = 'solve.gate.v1';
+export { GATE };
 const LAYERS = '@layer k.reset, k.tokens, k.base, k.components, k.skin, k.lock;';
 interface ControllerLike {
   core: { definition: CompiledDefinition };
@@ -55,21 +57,43 @@ interface ControllerLike {
   setSettings(patch: any): Promise<unknown>;
 }
 interface SessionsLike { controller?: ControllerLike; subscribe(listener: () => void): () => void; getStatus?(): any; inspectArchive?(commitId?: string): Promise<any> }
-interface BgmLike { status(): BgmStatus; setEnabled(v: boolean): void; setVolume(v: number): void; addTracks(t: BgmTrack[]): void; removeTrack(id: string): void; subscribe(l: () => void): () => void }
-export interface StatusBarHost {
-  sessions(): SessionsLike | undefined;
-  onSessions(listener: () => void): () => void;
-  bgm(): BgmLike | undefined;
-  injection?(): InjectionReport | undefined;
-  gateRegister?: (definition: Definition, characters: string[]) => Promise<string>;
-  gateUnregister?: () => Promise<void>;
-  source?: string;
+interface BgmLike {
+  status(): BgmStatus; setEnabled(v: boolean): void; setVolume(v: number): void; addTracks(t: BgmTrack[], into?: string[]): void; removeTrack(id: string): void; subscribe(l: () => void): () => void;
+  setUseDefaults?(on: boolean): void; setActive?(id: string): void; next?(): void; preview?(id: string): void; updateTrack?(id: string, patch: { title?: string; moods?: string[] }): void;
+  createCollection?(name: string, tracks?: string[]): string; renameCollection?(id: string, name: string): void; deleteCollection?(id: string): void; setInCollection?(id: string, tracks: string[], remove?: boolean): void;
+  failed?: string;
 }
+export interface StatusBarHost { sessions(): SessionsLike | undefined; onSessions(listener: () => void): () => void; bgm(): BgmLike | undefined; injection?(): InjectionReport | undefined; source?: string }
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const safeDecode = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 const read = <T,>(scope: any, key: string, fallback: T): T => { try { return JSON.parse(scope.localStorage?.getItem(key) ?? 'null') ?? fallback; } catch { return fallback; } };
 const write = (scope: any, key: string, value: unknown) => { try { scope.localStorage?.setItem(key, JSON.stringify(value)); } catch { /* private mode */ } };
+
+/** ⚙ 设置 › 音乐 over the player (default library, the player's tracks, the card author's, collections). */
+function musicHost(bgm: BgmLike, st: BgmStatus, model: StatusModel): MusicHost {
+  const spec = (model.def as { bgm?: { mood?: string } }).bgm;
+  const moodField = spec?.mood ? model.meta(spec.mood.split('.')) : undefined;
+  const moods = moodField?.values ?? [...new Set(st.library.defaults.flatMap(t => t.moods))];
+  const tracks: MusicTrack[] = [
+    ...(st.library.defaults ?? []).map(t => ({ id: t.id, title: t.title ?? t.id, url: t.url, tags: t.moods, kind: 'default' as const,
+      ...(t.composer || t.performer ? { detail: [t.composer, t.performer].filter(Boolean).join(' · ') } : {}), ...(t.seconds ? { seconds: t.seconds } : {}) })),
+    ...st.library.player.map(t => ({ id: t.id, title: t.title ?? decodeURIComponent(t.url.split('/').pop() ?? t.url), url: t.url, tags: t.moods, kind: 'mine' as const })),
+    ...st.library.author.map(t => ({ id: t.id, title: t.title ?? t.id, url: t.url, tags: t.moods, kind: 'author' as const })),
+  ];
+  const sel = st.selection as { track?: { id: string }; url?: string };
+  return {
+    tracks, collections: st.collections ?? [], active: st.active ?? 'all', useDefaults: st.useDefaults !== false, defaultsState: st.defaultsState ?? { state: 'off' }, moods, pool: st.pool ?? 0,
+    ...(st.enabled && sel.track ? { playingId: sel.track.id } : {}), ...(bgm.failed && bgm.failed === sel.url ? { failed: true } : {}),
+    setActive: id => bgm.setActive?.(id), setUseDefaults: on => bgm.setUseDefaults?.(on),
+    add: (t, into) => bgm.addTracks([{ id: 'mine_' + Date.now().toString(36), url: t.url, moods: t.tags, ...(t.title ? { title: t.title } : {}) }], into),
+    update: (id, patch) => bgm.updateTrack?.(id, { ...(patch.title !== undefined ? { title: patch.title } : {}), ...(patch.tags ? { moods: patch.tags } : {}) }),
+    remove: id => bgm.removeTrack(id),
+    createCollection: (name, list) => bgm.createCollection?.(name, list) ?? '', renameCollection: (id, name) => bgm.renameCollection?.(id, name),
+    deleteCollection: id => bgm.deleteCollection?.(id), setInCollection: (id, list, remove) => bgm.setInCollection?.(id, list, remove),
+    preview: id => bgm.preview?.(id), next: () => bgm.next?.(),
+  };
+}
 
 /** Mount once per page; follows chat binding changes. Returns a disposer. */
 export function installStatusBar(scope: any, host: StatusBarHost): () => void {
@@ -127,12 +151,29 @@ export function installStatusBar(scope: any, host: StatusBarHost): () => void {
   doc.addEventListener('kami-runtime-ready', onSkin);
   doc.addEventListener('solve:statusbar-prefs', onSkin);
 
+  // Phones: the floating bar sits just above the input area (its buttons row included), however tall that is.
+  let watched: Element | null = null;
+  const fit = () => {
+    const form = doc.getElementById('send_form');
+    if (form !== watched) { resize?.disconnect(); watched = form; if (form) resize?.observe(form); }
+    if (!form) { el.style.removeProperty('--solve-launcher-bottom'); return; }
+    const gap = Math.round(scope.innerHeight - form.getBoundingClientRect().top + 8);
+    if (gap > 0 && gap < scope.innerHeight / 2) el.style.setProperty('--solve-launcher-bottom', gap + 'px'); else el.style.removeProperty('--solve-launcher-bottom');
+  };
+  const resize: ResizeObserver | undefined = typeof scope.ResizeObserver === 'function' ? new scope.ResizeObserver(() => fit()) : undefined;
+  const fitTimer = scope.setInterval?.(fit, 2000);
+  scope.addEventListener?.('resize', fit);
+  fit();
+
   const root: Root = createRoot(app);
   root.render(<PortalContext.Provider value={portal}><KitProvider value={solveKit}><Live scope={scope} host={host} /></KitProvider></PortalContext.Provider>);
   const removeMenu = installWandMenu(scope);
+  const removeButtons = installButtons(scope, { controller: () => host.sessions()?.controller as never, onSessions: host.onSessions,
+    openDebug: () => doc.dispatchEvent(new scope.CustomEvent(OPEN_EVENT, { detail: 'debug' })) });
   return () => {
     doc.removeEventListener('kami:skin-changed', onSkin); doc.removeEventListener('kami-runtime-ready', onSkin); doc.removeEventListener('solve:statusbar-prefs', onSkin);
-    removeMenu(); detachKami?.(); root.unmount(); el.remove();
+    removeMenu(); removeButtons(); detachKami?.(); root.unmount(); el.remove();
+    resize?.disconnect(); scope.clearInterval?.(fitTimer); scope.removeEventListener?.('resize', fit);
   };
 }
 
@@ -167,42 +208,8 @@ function installWandMenu(scope: any): () => void {
   return () => { scope.clearInterval?.(timer); box?.remove(); };
 }
 
-let cachedOfficial: Definition | undefined;
-function officialDef(): Definition { return (cachedOfficial ??= compileStructure(officialStructure)); }
-async function readCardSnapshot(scope: any, ctx: any): Promise<CardSnapshot> {
-  const char = ctx?.characters?.[String(ctx?.characterId)];
-  const rawScripts = char?.data?.extensions?.tavern_helper?.scripts ?? char?.data?.extensions?.TavernHelper_scripts;
-  const scripts = Array.isArray(rawScripts)
-    ? rawScripts.map((x: any) => ({ name: String(x?.name ?? ''), content: String(x?.content ?? x?.value ?? '') }))
-    : [];
-  const entries: { comment: string; content: string }[] = [];
-  const embedded = char?.data?.character_book?.entries;
-  if (Array.isArray(embedded)) {
-    for (const e of embedded) entries.push({ comment: String(e?.comment ?? e?.name ?? ''), content: String(e?.content ?? '') });
-  }
-  if (typeof char?.data?.extensions?.world === 'string' && char.data.extensions.world) {
-    try {
-      const wi = await readWorldInfoSelection(() => scope.SillyTavern.getContext(), { characterBook: true }, scope.fetch.bind(scope));
-      for (const e of wi.entries) entries.push({ comment: String(e.comment ?? ''), content: String(e.content ?? '') });
-    } catch { /* world book empty or unreachable */ }
-  }
-  const greeting = typeof char?.first_mes === 'string' ? char.first_mes : (typeof ctx?.chat?.[0]?.mes === 'string' ? ctx.chat[0].mes : '');
-  const chatVariables = (ctx?.chatMetadata?.variables && typeof ctx.chatMetadata.variables === 'object' ? ctx.chatMetadata.variables : {}) as Record<string, unknown>;
-  const messages = Array.isArray(ctx?.chat) ? ctx.chat.slice(0, 20).map((x: any) => typeof x?.mes === 'string' ? x.mes : '') : [];
-  return { greeting, scripts, entries, chatVariables, messages };
-}
-function persistChatDisabled(ctx: any, disabled: boolean): void {
-  if (!ctx?.chatMetadata || typeof ctx.chatMetadata !== 'object') return;
-  if (disabled) ctx.chatMetadata.solve_disabled = true; else delete ctx.chatMetadata.solve_disabled;
-  try { Promise.resolve(ctx.saveMetadata?.()).catch(() => undefined); } catch { /* ignore */ }
-}
-
-type GateUi = { mode: 'ask' | 'other' | 'own-notice' | 'off'; chatKey: string; card: string; avatar: string; detection?: Detection; chat?: ChatGateState };
-const isUnboundPhase = (p?: string) => !p || p === 'idle' || p === 'unbound';
-
 /** Re-renders on every engine change; the status bar shows only for a bound chat with a layout, the debug panel and builder open from the wand menu. */
 function Live({ scope, host }: { scope: any; host: StatusBarHost }) {
-  const K = useKit();
   const [, tick] = React.useReducer((n: number) => n + 1, 0);
   const sessions = host.sessions();
   const controller = sessions?.controller;
@@ -213,19 +220,8 @@ function Live({ scope, host }: { scope: any; host: StatusBarHost }) {
   const [debug, setDebug] = React.useState(false);
   const [builder, setBuilder] = React.useState(false);
   const [settingsAt, setSettingsAt] = React.useState(0);
-  const [unboundSection, setUnboundSection] = React.useState<string | undefined>();
   const images = React.useMemo(() => new ImageService(scope), [scope]);
   React.useEffect(() => () => images.dispose(), [images]);
-
-  const [prefs, setPrefs] = React.useState<LocalPrefs>(() => ({ revealSpoilers: false, ...read(scope, PREFS, {}) }));
-  React.useEffect(() => {
-    write(scope, PREFS, prefs);
-    try { scope.document.dispatchEvent(new scope.CustomEvent('solve:statusbar-prefs')); } catch { /* old browser */ }
-  }, [prefs]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [gatePrefs, setGatePrefsState] = React.useState<GatePrefs>(() => ({ ...GATE_DEFAULTS, ...read<Partial<GatePrefs>>(scope, GATE, {}) }));
-  const setGatePrefs = React.useCallback((patch: Partial<GatePrefs>) => setGatePrefsState(p => { const next = { ...p, ...patch }; write(scope, GATE, next); return next; }), []); // eslint-disable-line react-hooks/exhaustive-deps
-  const [updatePrefs, setUpdatePrefsState] = React.useState<UpdatePrefs>(() => ({ ...UPDATE_DEFAULTS, ...read<Partial<UpdatePrefs>>(scope, UPDATE, {}) }));
-  const setUpdatePrefs = React.useCallback((patch: Partial<UpdatePrefs>) => setUpdatePrefsState(p => { const next = { ...p, ...patch }; write(scope, UPDATE, next); return next; }), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   let bar: { def: CompiledDefinition; state: LogicalState } | undefined;
   if (controller) {
@@ -244,152 +240,28 @@ function Live({ scope, host }: { scope: any; host: StatusBarHost }) {
       else if (what === 'builder') setBuilder(true);
       else if (what === 'settings') {
         if (hasBar.current) setSettingsAt(Date.now());
-        else setUnboundSection('structure');
+        else if (!host.sessions()?.controller && ['choose', 'off', 'error', 'unbound'].includes(String((host.sessions()?.getStatus?.() as { phase?: string } | undefined)?.phase))) {
+          // No SOLVE in this chat yet: the way in is 选择数据结构.
+          doc.dispatchEvent(new scope.CustomEvent(OPEN_GATE));
+        }
+        else {
+          // Say why: the session's own reason (not bound, still loading, an error), not a generic sentence.
+          let st: { phase?: string; reason?: string } | undefined;
+          try { st = host.sessions()?.getStatus?.() as { phase?: string; reason?: string } | undefined; } catch { st = undefined; }
+          const ctl = host.sessions()?.controller;
+          let detail: string;
+          if (!host.sessions()) detail = '这张角色卡没有加载 SOLVE（SOLVE 写在角色脚本里时，只在那张卡上生效；也可能还在加载）。';
+          else if (ctl && !(ctl.core.definition.display as { layout?: unknown[] } | undefined)?.layout?.length) detail = '这张卡的数据结构没有状态栏。';
+          else if (st?.phase === 'loading') detail = `SOLVE 正在恢复这个聊天（${st.reason || '请稍等'}），稍后再试。`;
+          else if (st?.phase === 'error') detail = `SOLVE 绑定这个聊天时出错：${st.reason || '原因未知'}。可以刷新页面，或在「SOLVE 调试 › 概览」里查看。`;
+          else detail = `当前聊天没有启用 SOLVE：${st?.reason || '原因未知'}。`;
+          if (scope.toastr?.info) scope.toastr[st?.phase === 'error' ? 'error' : 'info'](detail, 'SOLVE', { timeOut: 12000 }); else scope.alert?.(detail);
+        }
       }
     };
     doc.addEventListener(OPEN_EVENT, onOpen);
-    let detachChat: (() => void) | undefined;
-    try {
-      const stCtx = scope.SillyTavern?.getContext?.(), ev = stCtx?.eventTypes?.CHAT_CHANGED;
-      if (stCtx?.eventSource && ev) {
-        const onChat = () => tick();
-        stCtx.eventSource.on(ev, onChat);
-        detachChat = () => stCtx.eventSource.removeListener?.(ev, onChat);
-      }
-    } catch { /* ignore */ }
-    return () => { doc.removeEventListener(OPEN_EVENT, onOpen); detachChat?.(); };
+    return () => doc.removeEventListener(OPEN_EVENT, onOpen);
   }, [scope]);
-
-  // ── 聊天入口自动检测与兼容（无变量卡自动/提示启用官方结构，MVU/ERA 卡自动避让）──
-  const [gateUi, setGateUi] = React.useState<GateUi | undefined>();
-  const gateDoneForRef = React.useRef<string>('');
-  const lastChatKeyRef = React.useRef<string>('');
-  let status: any; try { status = sessions?.getStatus?.(); } catch { status = undefined; }
-  let ctx: any; try { ctx = scope.SillyTavern?.getContext?.(); } catch { ctx = undefined; }
-  const char = ctx?.characters?.[String(ctx?.characterId)];
-  const avatar = typeof char?.avatar === 'string' ? char.avatar : '';
-  const cardName = typeof char?.name === 'string' && char.name ? char.name : (avatar || '当前角色');
-  const chatId = typeof ctx?.chatId === 'string' ? ctx.chatId : '';
-  const isGroup = Boolean(ctx?.groupId);
-  const chatKey = avatar && chatId && !isGroup ? `${chatId}\0${avatar}` : '';
-  const phase = status?.phase as string | undefined;
-
-  React.useEffect(() => {
-    if (lastChatKeyRef.current !== chatKey) {
-      lastChatKeyRef.current = chatKey;
-      gateDoneForRef.current = '';
-      setGateUi(undefined);
-    }
-    if (controller) {
-      setGateUi(prev => prev && prev.mode !== 'own-notice' ? undefined : prev);
-      return undefined;
-    }
-    if (!chatKey || !isUnboundPhase(phase)) {
-      if (phase === 'error') { gateDoneForRef.current = ''; setGateUi(undefined); }
-      return undefined;
-    }
-    if (ctx?.chatMetadata?.solve_disabled) {
-      setGateUi(prev => prev?.chatKey === chatKey && (prev.mode === 'off' || prev.mode === 'other') ? prev : {
-        mode: 'off', chatKey, card: cardName, avatar, chat: { on: false, reason: '已在这个聊天关闭 SOLVE' },
-      });
-      return undefined;
-    }
-    if (gateDoneForRef.current === chatKey) return undefined;
-    let cancelled = false;
-    const timer = scope.setTimeout(() => {
-      void (async () => {
-        try {
-        if (cancelled) return;
-        let liveCtx: any; try { liveCtx = scope.SillyTavern?.getContext?.(); } catch { liveCtx = undefined; }
-        const liveSessions = host.sessions();
-        if (cancelled || !liveCtx || liveSessions?.controller || !isUnboundPhase(liveSessions?.getStatus?.()?.phase)) return;
-        const liveChar = liveCtx.characters?.[String(liveCtx.characterId)];
-        const liveAvatar = typeof liveChar?.avatar === 'string' ? liveChar.avatar : '';
-        const liveChatKey = liveAvatar && typeof liveCtx.chatId === 'string' && !liveCtx.groupId ? `${liveCtx.chatId}\0${liveAvatar}` : '';
-        if (liveChatKey !== chatKey) return;
-        if (liveCtx.chatMetadata?.solve_disabled) {
-          setGateUi({ mode: 'off', chatKey, card: cardName, avatar, chat: { on: false, reason: '已在这个聊天关闭 SOLVE' } });
-          return;
-        }
-        const snap = await readCardSnapshot(scope, liveCtx);
-        if (cancelled || host.sessions()?.controller || !isUnboundPhase(host.sessions()?.getStatus?.()?.phase)) return;
-        const detection = detectFrameworks(snap);
-        gateDoneForRef.current = chatKey;
-        const remembered = gatePrefs.remembered[avatar]?.choice;
-        if (detection.framework === 'solve') {
-          setGateUi({ mode: 'own-notice', chatKey, card: cardName, avatar, detection });
-          return;
-        }
-        if (detection.framework === 'mvu' || detection.framework === 'era') {
-          if (remembered === 'on') {
-            persistChatDisabled(liveCtx, false);
-            await host.gateRegister?.(officialDef(), [avatar]).catch(() => undefined);
-            return;
-          }
-          persistChatDisabled(liveCtx, true);
-          const chat: ChatGateState = { on: false, reason: `检测到 ${FRAMEWORK_NAME[detection.framework]} 变量，已自动避让`, framework: detection.framework };
-          setGateUi({ mode: remembered === 'skip' || gatePrefs.whenOther === 'silent' ? 'off' : 'other', chatKey, card: cardName, avatar, detection, chat });
-          return;
-        }
-        if (remembered === 'use' || remembered === 'on' || (!remembered && gatePrefs.whenNone === 'use')) {
-          persistChatDisabled(liveCtx, false);
-          await host.gateRegister?.(officialDef(), [avatar]).catch(() => undefined);
-          return;
-        }
-        if (remembered === 'skip' || (!remembered && gatePrefs.whenNone === 'skip')) {
-          setGateUi({ mode: 'off', chatKey, card: cardName, avatar, detection, chat: { on: false, reason: '未启用默认数据结构' } });
-          return;
-        }
-        setGateUi({ mode: 'ask', chatKey, card: cardName, avatar, detection });
-        } catch (err) { console.warn('[SOLVE gate]', err); }
-      })();
-    }, 350);
-    return () => { cancelled = true; scope.clearTimeout(timer); };
-  }, [controller, phase, chatKey, gatePrefs.whenNone, gatePrefs.whenOther]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const enableDefaultForChat = async (remember?: boolean, choice: 'use' | 'on' = 'use') => {
-    let liveCtx: any; try { liveCtx = scope.SillyTavern?.getContext?.(); } catch { liveCtx = undefined; }
-    persistChatDisabled(liveCtx, false);
-    if (remember && avatar) setGatePrefs({ remembered: { ...gatePrefs.remembered, [avatar]: { name: cardName, choice } } });
-    gateDoneForRef.current = chatKey;
-    setGateUi(undefined);
-    setUnboundSection(undefined);
-    if (avatar && host.gateRegister) await host.gateRegister(officialDef(), [avatar]).catch(() => undefined);
-  };
-  const disableForChat = async (remember?: boolean, framework?: Detection['framework']) => {
-    let liveCtx: any; try { liveCtx = scope.SillyTavern?.getContext?.(); } catch { liveCtx = undefined; }
-    persistChatDisabled(liveCtx, true);
-    if (remember && avatar) setGatePrefs({ remembered: { ...gatePrefs.remembered, [avatar]: { name: cardName, choice: 'skip' } } });
-    gateDoneForRef.current = chatKey;
-    await host.gateUnregister?.().catch(() => undefined);
-    setGateUi(chatKey ? {
-      mode: 'off', chatKey, card: cardName, avatar,
-      chat: { on: false, reason: framework && framework !== 'solve' ? `检测到 ${FRAMEWORK_NAME[framework]} 变量，已自动避让` : '已在这个聊天关闭 SOLVE', ...(framework ? { framework } : {}) },
-    } : undefined);
-  };
-
-  const savedProfiles = (ctx?.extensionSettings?.connectionManager?.profiles ?? []) as { id: string; name: string; model?: string }[];
-  const unboundSettings: SettingsHost = {
-    setModule: async () => ({ ok: false, error: '当前聊天未启用 SOLVE' }),
-    setSettings: async () => ({ ok: false, error: '当前聊天未启用 SOLVE' }),
-    prefs, onPrefs: patch => setPrefs(p => ({ ...p, ...patch })),
-    ...(scope.KamiRuntimeNext?.hub ? { kami: true } : {}),
-    openDebug: () => { setUnboundSection(undefined); setDebug(true); },
-    openBuilder: () => { setUnboundSection(undefined); setBuilder(true); },
-    update: {
-      prefs: updatePrefs, onPrefs: setUpdatePrefs, cardMode: 'in-band',
-      ...(savedProfiles.length ? { profiles: savedProfiles.map(x => ({ id: x.id, name: x.name, ...(x.model ? { detail: x.model } : {}) })) } : {}),
-    },
-    structure: {
-      prefs: gatePrefs, onPrefs: setGatePrefs,
-      choices: [{ id: 'official', label: '官方数据结构', detail: 'SOLVE 自带' }],
-      ...(chatKey ? {
-        chat: gateUi?.chat ?? { on: false, reason: status?.reason || '当前聊天尚未启用 SOLVE' },
-        ...(avatar && host.gateRegister ? { setChat: (on: boolean) => { void (on ? enableDefaultForChat(false, gateUi?.chat?.framework ? 'on' : 'use') : disableForChat(false, gateUi?.chat?.framework)); } } : {}),
-      } : {}),
-    },
-    ...(unboundSection ? { section: unboundSection } : {}),
-  };
 
   const debugHost = React.useMemo<DebugHost>(() => ({
     version: `SOLVE ${VERSION}`,
@@ -398,10 +270,12 @@ function Live({ scope, host }: { scope: any; host: StatusBarHost }) {
     sessions: {
       get controller() { return host.sessions()?.controller as DebugHost['sessions']['controller']; },
       subscribe: (listener: () => void) => host.onSessions(listener),
-      getStatus: () => host.sessions()?.getStatus?.() ?? { phase: 'idle', reason: 'SOLVE 尚未加载' },
+      getStatus: () => { try { return host.sessions()?.getStatus?.() ?? { phase: 'idle', reason: 'SOLVE 尚未加载' }; } catch { return { phase: 'idle', reason: '聊天切换中' }; } },
       inspectArchive: (commitId?: string) => { const s = host.sessions(); if (!s?.inspectArchive) throw new Error('SOLVE 尚未加载'); return s.inspectArchive(commitId); },
     },
   }), [host]);
+  let ctx: any; try { ctx = scope.SillyTavern?.getContext?.(); } catch { ctx = undefined; }
+  const char = ctx?.characters?.[String(ctx?.characterId)];
   const character = typeof char?.name === 'string' ? char.name : undefined;
   const builderHost: BuilderHost = {
     start: officialStructure, published: officialStructure, official: officialStructure,
@@ -413,47 +287,44 @@ function Live({ scope, host }: { scope: any; host: StatusBarHost }) {
       {/* Separate stacking contexts: the builder above the debug panel above the status bar. */}
       <div style={{ position: 'relative', zIndex: 1 }}>{controller && bar
         ? <Bound key={bar.def.fingerprint} scope={scope} controller={controller} def={bar.def} state={bar.state} {...(bgm ? { bgm } : {})} images={images}
-          extras={{
-            openDebug: () => setDebug(true), openBuilder: () => setBuilder(true), ...(settingsAt ? { openSettings: settingsAt } : {}),
-            structure: {
-              prefs: gatePrefs, onPrefs: setGatePrefs,
-              ...(host.gateUnregister ? { setChat: (on: boolean) => { if (!on) void disableForChat(false); } } : {}),
-            },
-          }} />
+          extras={{ openDebug: () => setDebug(true), openBuilder: () => setBuilder(true), ...(settingsAt ? { openSettings: settingsAt } : {}), choices: structureChoices(host) }} />
         : null}</div>
-      {!controller && gateUi?.mode === 'ask' ? (
-        <AskDefaultDialog card={gateUi.card} structure={{ id: 'official', label: '官方数据结构', detail: 'SOLVE 自带' }}
-          onUse={remember => void enableDefaultForChat(remember, 'use')}
-          onSkip={remember => void disableForChat(remember)}
-          onChange={() => { setGateUi(undefined); setUnboundSection('structure'); }} />
-      ) : null}
-      {!controller && gateUi?.mode === 'other' && gateUi.detection ? (
-        <OtherFrameworkDialog card={gateUi.card} detection={gateUi.detection}
-          onClose={remember => void disableForChat(remember, gateUi.detection?.framework)}
-          onEnable={remember => void enableDefaultForChat(remember, 'on')} />
-      ) : null}
-      {gateUi?.mode === 'own-notice' && gateUi.detection ? (
-        <OwnStructureNotice card={gateUi.card} detection={gateUi.detection} onClose={() => setGateUi(undefined)} />
-      ) : null}
-      {!controller && gateUi?.mode === 'off' && gateUi.chat ? (
-        <OffLauncher chat={gateUi.chat} onEnable={() => void enableDefaultForChat(false, gateUi.chat?.framework ? 'on' : 'use')}
-          onSettings={() => setUnboundSection('structure')} />
-      ) : null}
-      {!controller && unboundSection ? (
-        <div style={{ position: 'relative', zIndex: 1 }}>
-          <K.Panel title="SOLVE 设置" onClose={() => setUnboundSection(undefined)} closeLabel="关闭" defaultSize={{ w: 680, h: 520 }}>
-            <SettingsBody host={unboundSettings} onBack={() => setUnboundSection(undefined)} backLabel="‹ 关闭" />
-          </K.Panel>
-        </div>
-      ) : null}
+      <div style={{ position: 'relative', zIndex: 1 }}>{controller ? null
+        : <GateLayer scope={scope} sessions={host.sessions as never} onSessions={host.onSessions} openDebug={() => setDebug(true)} />}</div>
       <div style={{ position: 'relative', zIndex: 2 }}>{debug ? <DebugPanel host={debugHost} onClose={() => setDebug(false)} /> : null}</div>
       <div style={{ position: 'relative', zIndex: 3 }}>{builder ? <StructureBuilder host={builderHost} onClose={() => setBuilder(false)} /> : null}</div>
     </>
   );
 }
 
+/** 清除本机数据: SOLVE's keys in localStorage and its IndexedDB cache. */
+export async function clearLocalData(scope: any): Promise<number> {
+  let n = 0;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < scope.localStorage.length; i++) { const k = scope.localStorage.key(i); if (k && /^solve[.:]/u.test(k)) keys.push(k); }
+    for (const k of keys) { scope.localStorage.removeItem(k); n++; }
+  } catch { /* storage unavailable */ }
+  try {
+    const dbs: { name?: string }[] = typeof scope.indexedDB?.databases === 'function' ? await scope.indexedDB.databases() : [{ name: 'solve-cache-v05' }];
+    for (const db of dbs) if (db.name && /^solve/u.test(db.name)) {
+      await new Promise<void>(resolve => { const r = scope.indexedDB.deleteDatabase(db.name); r.onsuccess = r.onerror = r.onblocked = () => resolve(); });
+      n++;
+    }
+  } catch { /* no IndexedDB */ }
+  return n;
+}
+
+/** The structures a chat can start with (for 设置 › 数据结构 › 默认数据结构). */
+function structureChoices(host: StatusBarHost): { id: string; label: string; detail?: string }[] {
+  try {
+    const list = (host.sessions() as { candidates?(): { id: string; label: string; version: string }[] } | undefined)?.candidates?.() ?? [];
+    return [...new Map(list.map(c => [c.id, { id: c.id, label: c.label, detail: c.version }])).values()];
+  } catch { return []; }
+}
+
 /** Opening view (previews) and the debug-panel entry. */
-export interface StatusBarExtras { initial?: { mode?: Mode; tab?: string; settings?: boolean; section?: string }; openDebug?: () => void; openBuilder?: () => void; openSettings?: number; update?: Partial<UpdateHost>; structure?: Partial<StructureHost> }
+export interface StatusBarExtras { initial?: { mode?: Mode; tab?: string; settings?: boolean; section?: string }; openDebug?: () => void; openBuilder?: () => void; openSettings?: number; update?: Partial<UpdateHost>; structure?: Partial<StructureHost>; choices?: { id: string; label: string; detail?: string }[] }
 /** The status bar for one bound controller (the tavern host and the design preview both render this). */
 export function Bound({ scope, controller, def, state, bgm, images, extras = {} }: { scope: any; controller: ControllerLike; def: CompiledDefinition; state: LogicalState; bgm?: BgmLike; images?: ImageService; extras?: StatusBarExtras }) {
   let status: { ready: boolean; busy: boolean; reason: string; pendingCount: number; generating?: boolean; mode?: 'in-band' | 'out-of-band' };
@@ -527,8 +398,12 @@ export function Bound({ scope, controller, def, state, bgm, images, extras = {} 
     ...(locked ? { locked } : {}),
     pending,
   };
-  // Who writes the operations (this browser). Read by the settings page; the controller does not use it yet.
-  const [updatePrefs, setUpdatePrefs] = React.useState<UpdatePrefs>(() => ({ ...UPDATE_DEFAULTS, ...read<Partial<UpdatePrefs>>(scope, UPDATE, {}) }));
+  // Who writes the operations (this browser). The controller reads it from storage on every reply.
+  const [updatePrefs, setUpdatePrefs] = React.useState<UpdatePrefs>(() => {
+    const saved = { ...UPDATE_DEFAULTS, ...read<Partial<UpdatePrefs>>(scope, UPDATE, {}) };
+    // Old defaults were saved with the rest; the controller reads them as the current one (operator.ts).
+    return { ...saved, api: migrateApi({ ...UPDATE_DEFAULTS.api, ...saved.api }, saved.rev), rev: PREFS_REV };
+  });
   React.useEffect(() => { write(scope, UPDATE, updatePrefs); }, [updatePrefs]); // eslint-disable-line react-hooks/exhaustive-deps
   // Macros the card already writes (auto injection skips them); rechecked when the card changes.
   const [cardMacros, setCardMacros] = React.useState<InjectKey[] | undefined>();
@@ -537,34 +412,67 @@ export function Bound({ scope, controller, def, state, bgm, images, extras = {} 
   const savedProfiles = (ctx?.extensionSettings?.connectionManager?.profiles ?? []) as { id: string; name: string; model?: string }[];
   const update: UpdateHost = {
     prefs: updatePrefs, onPrefs: patch => setUpdatePrefs(p => ({ ...p, ...patch })),
-    cardMode: (status as { mode?: 'in-band' | 'out-of-band' }).mode ?? 'in-band',
+    cardMode: (status as { cardMode?: 'in-band' | 'out-of-band'; mode?: 'in-band' | 'out-of-band' }).cardMode ?? (status as { mode?: 'in-band' | 'out-of-band' }).mode ?? 'in-band',
+    test: () => testOperator(scope),
+    ...(updatePrefs.source === 'custom' ? { models: () => listOperatorModels(scope) } : {}),
+    ...((controller as { lastOperator?: UpdateRun }).lastOperator ? { last: (controller as { lastOperator?: UpdateRun }).lastOperator! } : {}),
+    ...((controller as { generateOperations?: unknown }).generateOperations ? { rerun: async (): Promise<UpdateRun> => {
+      try { await (controller as any).generateOperations(); } catch (error) { return (controller as any).lastOperator ?? { ok: false, at: Date.now(), error: message(error) }; }
+      return (controller as any).lastOperator ?? { ok: true, at: Date.now() };
+    } } : {}),
     ...(savedProfiles.length ? { profiles: savedProfiles.map(x => ({ id: x.id, name: x.name, ...(x.model ? { detail: x.model } : {}) })) } : {}),
     ...((controller as { getContextPreview?: () => { operatorPrompt?: string } }).getContextPreview ? { prompt: () => (controller as any).getContextPreview().operatorPrompt ?? '' } : {}),
     ...((controller as { runtime?: unknown }).runtime ? { injectTexts: () => { try { return injectTexts(controller as never, updatePrefs.inject?.format ?? 'toon'); } catch { return {}; } } } : {}),
     ...(cardMacros ? { cardMacros } : {}),
     ...extras.update,
   };
-  // Default structure and the chat-entry checks (this browser). Read by the settings page; chat entry does not use it yet.
-  const [gatePrefs, setGatePrefs] = React.useState<GatePrefs>(() => ({ ...GATE_DEFAULTS, ...read<Partial<GatePrefs>>(scope, GATE, {}) }));
+  // 选择数据结构 for new chats (this browser).
+  const [gatePrefs, setGatePrefs] = React.useState<GatePrefs>(() => readGatePrefs(scope));
   React.useEffect(() => { write(scope, GATE, gatePrefs); }, [gatePrefs]); // eslint-disable-line react-hooks/exhaustive-deps
   const structure: StructureHost = {
     prefs: gatePrefs, onPrefs: patch => setGatePrefs(p => ({ ...p, ...patch })),
-    choices: [{ id: 'official', label: '官方数据结构', detail: 'SOLVE 自带' }],
-    chat: { on: true, reason: `正在使用「${(def as { label?: string }).label ?? def.id}」${def.version ? ' ' + def.version : ''}` },
+    choices: extras.choices?.length ? extras.choices : [{ id: 'solve-official', label: 'SOLVE 官方数据结构' }],
+    chat: { reason: `这个聊天用「${(def as { label?: string }).label ?? def.id}」${def.version ? ' ' + def.version : ''}。一个聊天开局后不能换数据结构；想换就开一个新聊天。` },
     ...extras.structure,
   };
+  // 设置存档 (the account): named sets of this structure's per-chat settings, and 「上次的设置」 recorded on every change.
+  const [, presetsTick] = React.useReducer((n: number) => n + 1, 0);
+  React.useEffect(() => { const doc: Document = scope.document; doc.addEventListener(PRESETS_EVENT, presetsTick); return () => doc.removeEventListener(PRESETS_EVENT, presetsTick); }, [scope]);
+  const andRecord = <T,>(task: () => Promise<T>) => async () => { const r = await task(); recordLast(scope, controller as never); return r; };
   const bgmStatus = bgm?.status();
+  const [btnPrefs, setBtnPrefs] = React.useState<ButtonPrefs>(() => buttonPrefs(scope));
   const settings: SettingsHost = {
-    setModule: (name, on) => locked ? Promise.resolve({ ok: false, error: locked }) : guard(() => controller.setModule(name, on)),
-    setSettings: patch => locked ? Promise.resolve({ ok: false, error: locked }) : guard(() => controller.setSettings(patch)),
+    setModule: (name, on) => locked ? Promise.resolve({ ok: false, error: locked }) : guard(andRecord(() => controller.setModule(name, on))),
+    setSettings: patch => locked ? Promise.resolve({ ok: false, error: locked }) : guard(andRecord(() => controller.setSettings(patch))),
+    clearLocal: () => clearLocalData(scope),
+    presets: {
+      list: listPresets(scope, def.id).map(p => ({ id: p.id, name: p.name, savedAt: p.savedAt })),
+      ...(lastSettings(scope, def.id) ? { last: lastSettings(scope, def.id)!.savedAt } : {}),
+      save: name => { try { savePreset(scope, controller as never, name); return { ok: true }; } catch (e) { return { ok: false, error: message(e) }; } },
+      overwrite: id => { try { const p = listPresets(scope, def.id).find(x => x.id === id); savePreset(scope, controller as never, p?.name ?? '未命名', id); return { ok: true }; } catch (e) { return { ok: false, error: message(e) }; } },
+      remove: id => deletePreset(scope, def.id, id),
+      apply: id => locked ? Promise.resolve({ ok: false, error: locked }) : guard(async () => {
+        const values = id === 'last' ? lastSettings(scope, def.id) : listPresets(scope, def.id).find(x => x.id === id);
+        if (!values) throw new Error('这套设置已经不在了');
+        await applyPreset(controller as never, values); recordLast(scope, controller as never);
+      }),
+    },
     prefs, onPrefs: patch => setPrefs(p => ({ ...p, ...patch })),
     ...(scope.KamiRuntimeNext?.hub ? { kami: true } : {}),
-    ...(bgm ? { tracks: { list: bgmStatus!.library.player, add: t => bgm.addTracks([{ ...t, id: 'mine_' + Date.now().toString(36) }]), remove: id => bgm.removeTrack(id) } } : {}),
+    ...(bgm && bgmStatus ? { music: musicHost(bgm, bgmStatus, model) } : {}),
     ...(locked ? { locked } : {}),
     ...(extras.openDebug ? { openDebug: extras.openDebug } : {}),
     ...(extras.openBuilder ? { openBuilder: extras.openBuilder } : {}),
     update,
     structure,
+    buttons: {
+      list: BUTTONS.map(b => ({ id: b.id, label: b.label, desc: b.desc, on: buttonShown(btnPrefs, b) })),
+      onToggle: (id, on) => {
+        const next = { ...btnPrefs, [id]: on };
+        setBtnPrefs(next); write(scope, BUTTON_PREFS, next);
+        try { scope.document.dispatchEvent(new scope.CustomEvent(BUTTONS_EVENT)); } catch { /* old browser */ }
+      },
+    },
     ...(gen ? { images: {
       prefs: imgPrefs, onPrefs: patch => setImgPrefs(p => ({ ...p, ...patch } as ImagePrefs)),
       plugins: gen.plugins(), ...(picked ? { active: PLUGIN_LABELS[picked] } : {}), usage: gen.usage(),
@@ -579,7 +487,7 @@ export function Bound({ scope, controller, def, state, bgm, images, extras = {} 
       : sel.source === 'mood' ? `按场景情绪「${sel.mood}」选曲` : '没有可用的曲目';
     const title = sel.track?.title ?? (sel.url ? safeDecode(String(sel.url).split('/').pop() ?? '') : '');
     return { title, source: bgmStatus.blocked ? source + '（点一下页面即可开始播放）' : source, playing: bgmStatus.playing, enabled: bgmStatus.enabled, volume: bgmStatus.volume,
-      onToggle: v => bgm.setEnabled(v), onVolume: v => bgm.setVolume(v) };
+      onToggle: v => bgm.setEnabled(v), onVolume: v => bgm.setVolume(v), ...(bgm.next ? { onNext: () => bgm.next!() } : {}) };
   })() : undefined;
   // Launcher place, last tab and folded/open state, per device class.
   const key = 'solve.statusbar.launcher.v1.' + (scope.innerWidth > 1000 ? 'desktop' : 'mobile');

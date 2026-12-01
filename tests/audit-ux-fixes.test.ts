@@ -265,7 +265,7 @@ test('gate.tsx 框架识别与无 ModelContext 的未绑定 SettingsBody 正常�
           onPrefs: () => {},
           setModule: async () => ({ ok: false, error: 'unbound' }),
           setSettings: async () => ({ ok: false, error: 'unbound' }),
-          structure: { prefs: GATE_DEFAULTS, onPrefs: () => {}, choices: [{ id: 'official', label: '官方数据结构' }], chat: { on: false, reason: '未开启' } },
+          structure: { prefs: GATE_DEFAULTS, onPrefs: () => {}, choices: [{ id: 'official', label: '官方数据结构' }], chat: { reason: '未开启' } },
           update: { prefs: UPDATE_DEFAULTS, onPrefs: () => {}, cardMode: 'in-band' },
         },
       }))

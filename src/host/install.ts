@@ -1,5 +1,6 @@
 import * as engine from '../index.js';
 import { SolveSessionManager } from './sessions.js';
+import { hideOperationBlocks } from './controller.js';
 import type { AttachOptions } from './controller.js';
 import type { PublicRegistrationOptions, PublicWorldInfoRegistrationOptions } from './sessions.js';
 import { fail } from '../json.js';
@@ -97,6 +98,8 @@ function createRuntime(scope: any, initial: { debugger?: DebugTarget; native?: b
   };
   const sessionWatchers = new Set<() => void>();
   let injection: ReturnType<typeof installInjection> | undefined;
+  /** Set once the page UI is up (it can ask the player): new chats wait for 选择数据结构. */
+  let gate: { auto?: () => string | undefined } | undefined;
   const manager = () => {
     if (!scope.SillyTavern?.getContext) throw new Error('SOLVE需要在SillyTavern 1.19页面内运行');
     if (!sessions) {
@@ -106,6 +109,11 @@ function createRuntime(scope: any, initial: { debugger?: DebugTarget; native?: b
       for (const watcher of sessionWatchers) watcher();
       // 随正文输出：生成前把操作说明、指南、变量和反馈注入写正文的模型（按设置 › 变量更新 › 提示词注入）。
       injection ??= installInjection(scope, () => sessions?.controller);
+      // The page's catalog: chats can always be bound to the official structure, whichever card is open (archived
+      // official chats resolve by fingerprint; new ones only when the player picks it in 选择数据结构).
+      void sessions.register(engine.compileStructure(engine.officialStructure), { characters: [], owner: 'catalog', priority: -1 })
+        .catch(error => console.warn('[SOLVE] 官方数据结构注册失败', error));
+      if (gate) sessions.setGate(gate);
     }
     return sessions;
   };
@@ -116,6 +124,11 @@ function createRuntime(scope: any, initial: { debugger?: DebugTarget; native?: b
     setVolume: (volume: number) => music().setVolume(volume),
     addTracks: (tracks: BgmTrack[]) => music().addTracks(tracks),
     removeTrack: (id: string) => music().removeTrack(id),
+    setActive: (id: string) => music().setActive(id),
+    setUseDefaults: (on: boolean) => music().setUseDefaults(on),
+    next: () => music().next(),
+    createCollection: (name: string, tracks?: string[]) => music().createCollection(name, tracks),
+    setInCollection: (id: string, tracks: string[], remove?: boolean) => music().setInCollection(id, tracks, remove),
     subscribe: (listener: () => void) => music().subscribe(listener),
   });
   const launch = () => { if (target) openDebugger(target, scope.document); };
@@ -138,25 +151,42 @@ function createRuntime(scope: any, initial: { debugger?: DebugTarget; native?: b
   let carrierSource: string | undefined = LOADED_FROM;
   let disposeStatusBar: (() => void) | undefined;
   let uninstallFetch: (() => void) | undefined;
+  let unhide: (() => void) | undefined;
+  let tornDown = false;
+  /**
+   * Remove everything this runtime put into the page: the status bar layer (dialogs, floating button, quick buttons,
+   * wand-menu entries), the debug panel, chat bindings (their event listeners and macros), prompt injections, music,
+   * the fetch guard, the generation interceptor and the globals. Chats, settings and saved presets are the player's
+   * data and stay. The operation-block display hook turns itself off.
+   */
   const teardown = (full = true) => {
-    unwatchSessions?.(); unwatchSessions = undefined;
-    unwatchController?.(); unwatchController = undefined;
+    if (full && tornDown) return;
+    if (full) tornDown = true;
+    try { disposeStatusBar?.(); } catch (error) { console.warn('[SOLVE] 卸载状态栏出错', error); }
+    disposeStatusBar = undefined;
+    unwatchSessions?.(); unwatchController?.(); unwatchSessions = unwatchController = undefined;
     bgm?.dispose(); bgm = undefined;
     injection?.dispose(); injection = undefined;
     sessions?.dispose(); sessions = undefined;
-    disposeStatusBar?.(); disposeStatusBar = undefined;
-    uninstallFetch?.(); uninstallFetch = undefined;
     for (const watcher of sessionWatchers) watcher();
+    if (full) sessionWatchers.clear();
     closeDebugger();
+    unhide?.(); unhide = undefined;
+    uninstallFetch?.(); uninstallFetch = undefined;
     if (full) {
+      if (scope.solve_generation_interceptor === interceptor) delete scope.solve_generation_interceptor;
       if (scope[registryKey]?.api === api) delete scope[registryKey];
       if (scope.SOLVE === api) delete scope.SOLVE;
+      delete scope.__SOLVE_LOADING__;
+      console.info('[SOLVE] 已卸载，页面上不留 SOLVE 的界面和钩子');
     }
   };
   const ensureFetch = () => {
-    if (uninstallFetch || !scope.fetch || !scope.location) return;
+    if (tornDown || uninstallFetch || !scope.fetch || !scope.location) return;
     const upstream = scope.fetch;
     const wrapped = function(input: RequestInfo | URL, init?: RequestInit) {
+      // Torn down while another script kept our wrapper inside its own: pass straight through.
+      if (tornDown) return upstream.call(scope, input, init);
       let url: URL;
       try { url = new URL(typeof input === 'string' ? input : 'url' in input ? input.url : input.href, scope.location.href); }
       catch { return upstream.call(scope, input, init); }
@@ -200,6 +230,8 @@ function createRuntime(scope: any, initial: { debugger?: DebugTarget; native?: b
     registerWorldInfo(definition: Definition, options: PublicWorldInfoRegistrationOptions = {}) { return manager().registerWorldInfo(definition, { ...publicOptions(options), owner: 'native', priority: 0 }); },
     readWorldInfo(options: WorldInfoSelection = {}) { return readWorldInfoSelection(() => scope.SillyTavern.getContext(), options, scope.fetch.bind(scope)); },
     detach() { sessions?.detach(); },
+    /** Remove SOLVE from the page now (as when its last script is turned off). Loading it again starts fresh. */
+    uninstall() { teardown(); },
     get controller() { return sessions?.controller; },
     get sessions() { return readOnlySessions(); },
     distribution() { return { native, providers: [...providers].map(([id, kind]) => ({ id, kind })), ...(carrierSource ? { source: carrierSource } : {}) }; },
@@ -235,30 +267,37 @@ function createRuntime(scope: any, initial: { debugger?: DebugTarget; native?: b
         async dispose() {
           if (disposed) return; disposed = true; providers.delete(owner);
           if (sessions) await sessions.unregister(owner);
-          if (!native && !providers.size) teardown(false);
+          // The last script that loaded SOLVE is gone (turned off, removed, or its card closed): leave nothing behind.
+          if (!native && !providers.size) teardown(true);
         }
       });
     }
   });
-  scope.solve_generation_interceptor = (chat: any[], size: number, abort: (immediate: boolean) => void) => sessions?.controller?.intercept(chat, size, abort);
+  const interceptor = (chat: any[], size: number, abort: (immediate: boolean) => void) => sessions?.controller?.intercept(chat, size, abort);
+  scope.solve_generation_interceptor = interceptor;
   const configure = (options: { debugger?: DebugTarget; native?: boolean }) => {
     if (options.debugger) target = options.debugger;
     native ||= Boolean(options.native);
   };
   configure(initial);
   // Status bar in the page (browser only; the declared layout decides whether anything is shown).
+  // Operation blocks stay hidden in the chat whenever SOLVE is on the page (also while a chat is loading or not bound).
+  try {
+    const formatter = scope.SillyTavern?.getContext?.()?.messageFormatter;
+    if (formatter?.addHook) unhide = hideOperationBlocks(formatter, () => !tornDown && scope[registryKey] !== undefined);
+  } catch (error) { console.warn('[SOLVE] 隐藏操作块的显示钩子没有装上', error); }
   const mountStatusBar = () => {
-    if (disposeStatusBar || !scope.document?.body || typeof scope.CSSStyleSheet !== 'function' || !('adoptedStyleSheets' in (scope.Document?.prototype ?? {}))) return;
+    if (tornDown || disposeStatusBar || !scope.document?.body || typeof scope.CSSStyleSheet !== 'function' || !('adoptedStyleSheets' in (scope.Document?.prototype ?? {}))) return;
     disposeStatusBar = () => undefined;
     void import('./statusbar.js').then(m => {
-      if (!disposeStatusBar) return;
+      if (tornDown || !disposeStatusBar) return;
+      gate = {};
+      if (scope.SillyTavern?.getContext) manager().setGate(gate);
       disposeStatusBar = m.installStatusBar(scope, {
         sessions: () => sessions,
         onSessions: (listener: () => void) => { sessionWatchers.add(listener); return () => { sessionWatchers.delete(listener); }; },
         bgm: () => sessions ? bgm : undefined,
         injection: () => injection?.report(),
-        gateRegister: (definition, characters) => manager().register(definition, { characters, owner: 'gate', priority: -10 }),
-        gateUnregister: () => manager().unregister('gate'),
         ...(carrierSource ? { source: carrierSource } : {}),
       });
     }).catch(error => { disposeStatusBar = undefined; console.warn('[SOLVE] 状态栏加载失败', error); });

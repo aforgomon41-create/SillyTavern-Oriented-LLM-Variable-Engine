@@ -6,7 +6,7 @@ import { selectGuides } from './guides.js';
 import { schemaText } from './schema-text.js';
 import { projectFacets } from './facets.js';
 import type { CompiledDefinition, Feedback, Json, LogicalState, View } from './types.js';
-import { applyProjectionRules, computedFor, listWarnings, migrationText, presetText } from './features.js';
+import { applyProjectionRules, computedFor, imageReminder, listWarnings, migrationText, presetText } from './features.js';
 
 export interface ProjectionOptions { view?: View; paths?: string[] }
 export function project(def: CompiledDefinition, state: LogicalState, options: ProjectionOptions = {}): Json {
@@ -38,7 +38,7 @@ export function project(def: CompiledDefinition, state: LogicalState, options: P
         const outputKey = entity ? `@${entity.id}` : key;
         if (Object.hasOwn(out, outputKey)) fail('PROJECTION_KEY_COLLISION', `实体标记导致键冲突：${outputKey}`);
         out[outputKey] = result;
-        for (const computed of computedFor(def, p, child)) {
+        for (const computed of computedFor(def, p, child, value as Record<string, unknown>)) {
           const computedKey = `${outputKey}(${computed.label})`;
           if (!Object.hasOwn(value, computedKey)) out[computedKey] = computed.value;
         }
@@ -62,6 +62,7 @@ export function guide(def: CompiledDefinition, state: LogicalState, tag?: string
   const engine = tag ? [] : [
     ...(state.engineState.migration ? [migrationText(def, state.engineState.migration)] : []),
     ...listWarnings(def, state, parts => dormant(def, state, parts)),
+    ...imageReminder(def, state, parts => dormant(def, state, parts)),
     presetText(def, state),
   ];
   return [tag ? '' : def.guide ?? '', ...Object.entries(def.modules ?? {}).filter(([name]) => (!tag || tag === name) && isModuleEnabled(def, state, name)).map(([, m]) => m.guide ?? ''), ...selectGuides(def, state, tag), ...engine].filter(Boolean).join('\n');
@@ -111,13 +112,15 @@ export function sop(): string {
   ].join('\n');
 }
 export interface MacroRegistry { registerMacro(name: string, options: Record<string, unknown>): unknown; unregisterMacro?(name: string): unknown }
-export function registerMacros(registry: MacroRegistry, read: () => { definition: CompiledDefinition; state: LogicalState; feedback: Feedback[] }): () => void {
+/** `silent`: another model writes the operations (out-of-band), so the instructions for writing them stay empty. */
+export function registerMacros(registry: MacroRegistry, read: () => { definition: CompiledDefinition; state: LogicalState; feedback: Feedback[] }, silent: () => boolean = () => false): () => void {
   const names = ['solve_toon', 'solve_json', 'solve_val', 'solve_SOP', 'solve_schema', 'solve_guide', 'solve_feedback'];
   for (const name of names) {
     const registered = registry.registerMacro(name, {
       category: 'solve', unnamedArgs: [{ name: 'selector', optional: true }],
       description: 'SOLVE 已归档状态',
       handler: (ctx: any) => {
+        if (['solve_SOP', 'solve_schema', 'solve_guide', 'solve_feedback'].includes(name) && silent()) return '';
         // The operation guide does not depend on the state.
         if (name === 'solve_SOP') return sop();
         // Not ready (history needs a replay, chat switching…): output nothing rather than stale state or a broken prompt.

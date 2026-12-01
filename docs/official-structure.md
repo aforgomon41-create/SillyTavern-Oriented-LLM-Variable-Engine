@@ -83,7 +83,7 @@
 | 键 | 名称 | 类型 | 子模块 |
 | --- | --- | --- | --- |
 | `rank` | 位阶 | 文字 | 由操作 LLM 依世界观推断 |
-| `attributes_dnd` / `attributes_wod` / `attributes_fate` / `attributes_fu` | 属性 | 见 4.4，四种体系互斥，同一时间只有开启的那一个 | 属性 |
+| `attributes_dnd` / `attributes_wod` / `attributes_fate` / `attributes_fu` / `attributes_coc` | 属性 | 见 4.4，五种体系互斥，同一时间只有开启的那一个 | 属性 |
 | `special` | 特殊属性 | 字典 `名称 → 文字、数字或 { value, max }` | 属性 |
 | `abilities` | 能力 | 引用字典 `能力 ID → { level?, progress? }` | 能力。能力本体在根节点 `abilities`（见 5.4），这里只写本人的等级与熟练度（0～100，锻炼和实战让它增长，满 100 等级加一并归零）；多人共有同一能力时引用同一个 ID |
 | `gauges` / `gaugesText` | 量表 | 字典 `名称 → { value, max }`（数值）或 `名称 → 一句描述`（描述） | 状态；两种写法由互斥组「量表与熟练度」决定 |
@@ -94,14 +94,15 @@
 
 ### 4.4 属性体系（互斥组 `attributes`）
 
-四种体系是一个**互斥组**（6.2）：玩家随时切换，同一时间只有一种开启；其余休眠，数据保留，LLM 看不到。所有属性都允许 `null`（空缺）。
+五种体系是一个**互斥组**（6.2）：玩家随时切换，同一时间只有一种开启；其余休眠，数据保留，LLM 看不到。所有属性都允许 `null`（空缺）。
 
 | 体系 | 键 | 值 | 状态栏 |
 | --- | --- | --- | --- |
 | `attributes_dnd` | `str dex con int wis cha` | 整数 0～30 或空缺；调整值 ⌊(值−10)/2⌋ 由引擎计算 | 数字 + 调整值小标 |
 | `attributes_wod` | 生理 `str dex sta`，心智 `int wits res`，互动 `pre man com` | 整数 ≥0，无上限，或空缺；**超凡** = 值≥1 时 ⌊(值−1)/5⌋，由引擎计算，模型可见、不可写 | 数字 + 超凡徽章 + 5 格进度（距下一点超凡） |
-| `attributes_fate` | `physique athletics melee shoot notice empathy rapport deceive provoke contacts investigate lore crafts burglary stealth drive resources will` | 阶梯 F/F+/E/E+/D/D+/C/C+/B/B+/A/A+/S/S+/EX 或空缺 | 阶梯 |
+| `attributes_fate` | 身体 `physique athletics melee shoot`，心智 `notice investigate lore will`，社交 `empathy rapport deceive provoke`，技艺 `stealth burglary crafts medicine` | 阶梯 F/F+/E/E+/D/D+/C/C+/B/B+/A/A+/S/S+/EX 或空缺。去掉了 FATE 原有的人脉（关系由社交模块记）、财富（钱是货币物品）、驾驶（座驾是物品，骑乘驾车归运动），加上医术 | 阶梯，按四类分组 |
 | `attributes_fu` | `might dex insight will` | 弱/普通/优秀/卓越 或空缺（对应原规则 d6/d8/d10/d12，只在提示框显示） | 四格阶梯 |
+| `attributes_coc` | 状态 `hp mp san`，身体 `str con siz dex app`，心智 `int pow edu luck`，修正 `hpMod mpMod sanMod` | 属性为整数 ≥0 或空缺（克苏鲁的呼唤第七版，常人 15～90）。hp/mp/san 是当前值，上限由引擎计算：生命 ⌊(con+siz)/10⌋、魔法 ⌊pow/5⌋、理智 99，各加对应修正（模型可写，平时不写）；上限以 `hp(上限)` 进入投影 | 状态为 当前/上限 条，属性为数字 |
 
 WOD 兼容「无限恐怖」类规则：中后期一项属性可达几十点，因此只显示数字，不用圆点。超凡示例：5→0，6→1，10→1，11→2。
 
@@ -240,7 +241,7 @@ SOLVE 引擎本来就有两种现成实体，由世界书 `[SOLVE:PREFABS]` / `[
 | 6.6 | 轮次 | `meta.round` = 该次模型回复所在的酒馆楼层号；保险规则：不小于上一提交的轮次 + 1（防止用 `/cut` 删中间楼层后编号回退）。切换回复版本、重新生成不改变轮次。`keyEvents` 等条目的 `round` 在写入时由引擎自动填写 |
 | 6.7 | 声明式投影 | 默认规则：在场角色输出全部字段；不在场角色只输出核心字段；社交只输出与用户角色和在场角色有关的条目；地点只输出当前位置、上级路径与相邻地点的全部字段，其余只输出名称 |
 | 6.8 | 剧透等级 | 前端能力，按字段读取等级，模型侧不受影响 |
-| 6.9 | 背景音乐 | 引擎负责播放。曲库由卡作者附带和玩家自行添加，两者都支持，每首标注情绪。选曲顺序：当前地点 `bgm` → 上级区域 `bgm` → 曲库中符合 `meta.mood` 的曲目。换曲淡入淡出；播放、暂停、音量在状态栏，设置存在玩家本机；浏览器要求首次播放前用户点击一次页面 |
+| 6.9 | 背景音乐 | 引擎负责播放。曲库有三部分：SOLVE 的默认曲库（外链，47 首 CC0 古典录音，见 gh-pages `solve/music/v1/`）、卡作者附带、玩家自行添加；每首带标签，和场景情绪同名的标签用来选曲。玩家可以建合集，选「播放来源」（默认曲库 / 全部 / 某个合集）。选曲顺序：当前地点 `bgm` → 上级区域 `bgm` → 播放来源里带 `meta.mood` 标签的曲目（一首放完换同情绪的下一首）。换曲淡入淡出；播放、暂停、音量在状态栏，设置存在玩家本机；浏览器要求首次播放前用户点击一次页面 |
 
 ## 7. 清单默认上限（玩家可改）
 
@@ -365,7 +366,7 @@ await SOLVE.register(SOLVE.compileStructure(SOLVE.officialStructure), { characte
 | `required` `optional` `nullable` `default` | 必填、可省略、可为空缺、默认值。未写时自动给默认值（文字 `''`、数值 0 或下限、枚举第一项、容器为空） |
 | `module` | 字段归属的模块（模块在 `modules` 中声明，可有 `parent`、`exclusive`）。可写数组：所有列出的模块都开启时字段才生效（如量表同时属于「状态」和「数值」） |
 | `list` | `{max, warn}` 清单上限与整理预警线 |
-| `computed` | `[{label, formula}]`，内置公式 `wodTranscend`、`dndModifier` |
+| `computed` | `[{label, formula}]`，内置公式 `wodTranscend`、`dndModifier`、`cocHpMax`、`cocMpMax`、`cocSanMax`（后三个读同一对象里的其他字段） |
 | `stamp` | 数组元素为 `{round, text}`，引擎自动填写轮次；模型可以直接写字符串 |
 | `sections` | 对象子字段的展示分组 `[{ label, keys }]`（只影响前端，不进入指纹）。官方结构：WOD 分 身体 / 心智 / 社交，DND 分 身体 / 心智 |
 | `hint` | 给模型的说明：写进 `{{solve_schema}}`（数据结构），跟在字段后面；没写时用 `desc`。字段所属模块关闭时连同字段一起不输出。跨字段的规则写在模块的 `guide` 或结构的 `guide` 里。不进入定义指纹 |
@@ -396,7 +397,7 @@ await SOLVE.register(SOLVE.compileStructure(SOLVE.officialStructure), { characte
 | `SOLVE.controller.getComputed()` | 全部计算值（按 JSON 指针），给状态栏用 |
 | `SOLVE.controller.getDisplay()` | 显示名、剧透等级、控件、布局 |
 | `SOLVE.controller.getMigration()` | 待发送的迁移指令（没有时为 `undefined`） |
-| `SOLVE.bgm.status()` / `setEnabled()` / `setVolume()` / `addTracks()` / `removeTrack()` / `subscribe()` | 背景音乐状态与玩家曲库（存于本机浏览器） |
+| `SOLVE.bgm.status()` / `setEnabled()` / `setVolume()` / `addTracks()` / `removeTrack()` / `subscribe()` / `setActive()` / `setUseDefaults()` / `next()` / `createCollection()` / `setInCollection()` | 背景音乐状态、玩家曲库与合集（存于本机浏览器） |
 
 ### 11.5 行为细节
 
@@ -454,7 +455,7 @@ await SOLVE.register(SOLVE.compileStructure(SOLVE.officialStructure), { characte
 | 清单上限 | 每个声明的清单一行：预警线、上限，可恢复默认；按根集合分组（角色 / 设定 / 势力），名称前缀所在的记录（如「社交 · 约定」）。所属模块关闭的清单不显示。改动先暂存，「保存」一次提交为一个玩家动作；预警线高于上限时不能保存 | 聊天（玩家动作 `setSettings`） |
 | 变化上限 | 声明了 `maxDelta` 的字段，0 表示不限 | 聊天（同上） |
 | 显示 | 「直接显示剧透」：剧透内容直接展开（`StatusModel` 的 `revealSpoilers` 选项），隐藏字段仍不显示 | 本机 |
-| 音乐 | 播放、音量；玩家自己的曲目（名称、链接、情绪），与作者曲库一起参与按情绪选曲；作者曲库只读列出 | 本机 |
+| 音乐 | 播放、音量、换一首；播放来源（默认曲库 / 全部曲目 / 合集）与合集管理；所有曲目一个列表，按名称或 #标签搜索、标签筛选、试听；添加曲目（名称、链接、标签，可同时放进合集），勾选后批量加入 / 移出合集 | 本机 |
 
 **宿主接口**（`StatusBar` 的 `settings` 属性，见 `src/ui/statusbar/settings.tsx`）：`setModule(name, on)`、`setSettings(patch)` → `{ ok } | { ok: false, error }`；`prefs` / `onPrefs(patch)`（本机偏好）；`tracks?: { list, add, remove }`（本机曲目）；`locked?`。`defaultSettings` 让面板直接打开设置页。设计预览与酒馆宿主（§11.8）都已接上真引擎。显示区另有「跟随卡密预设的皮肤」（只在页面上有卡密预设时出现，`prefs.skin`）。
 

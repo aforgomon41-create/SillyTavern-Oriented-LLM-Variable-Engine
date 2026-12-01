@@ -5,29 +5,41 @@ import type { BgmTrack, CompiledDefinition, ComputedFormula, Data, Definition, F
 
 /* ---------- computed fields ---------- */
 
-const FORMULAS: Record<string, (value: number) => number> = {
+type Siblings = Record<string, unknown> | undefined;
+const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+/** COC 7e maximum from sibling characteristics plus the sibling modifier `<key>Mod` (undefined while an input is unset). */
+const cocMax = (key: string, base: (p: Record<string, unknown>) => number | undefined) => (_value: number, p: Siblings) => {
+  if (!p) return NaN;
+  const b = base(p);
+  return b === undefined ? NaN : b + (num(p[key + 'Mod']) ?? 0);
+};
+const FORMULAS: Record<string, (value: number, parent?: Siblings) => number> = {
   /** WOD / Infinite-horror transcendence: one point per five beyond the first five (5→0, 6→1, 11→2). */
   wodTranscend: value => value >= 1 ? Math.floor((value - 1) / 5) : 0,
   dndModifier: value => Math.floor((value - 10) / 2),
+  /** Call of Cthulhu 7e maxima: HP ⌊(CON+SIZ)/10⌋, MP ⌊POW/5⌋, SAN 99 (− Cthulhu Mythos, kept in sanMod); each + its modifier. */
+  cocHpMax: cocMax('hp', p => { const con = num(p.con), siz = num(p.siz); return con === undefined || siz === undefined ? undefined : Math.floor((con + siz) / 10); }),
+  cocMpMax: cocMax('mp', p => { const pow = num(p.pow); return pow === undefined ? undefined : Math.floor(pow / 5); }),
+  cocSanMax: cocMax('san', () => 99),
 };
 export function formulaName(formula: ComputedFormula): string {
   if (typeof formula === 'function') return 'runtime-bound-by-definition-version';
   if (!Object.hasOwn(FORMULAS, formula)) fail('COMPUTED_FORMULA', `未知计算公式：${formula}`);
   return formula;
 }
-export function runFormula(formula: ComputedFormula, value: number): number | undefined {
+export function runFormula(formula: ComputedFormula, value: number, parent?: Siblings): number | undefined {
   const fn = typeof formula === 'function' ? formula : FORMULAS[formula];
   if (!fn) return undefined;
-  const result = fn(value);
+  const result = fn(value, parent);
   return typeof result === 'number' && Number.isFinite(result) ? result : undefined;
 }
-/** Computed values for one concrete path, as projection siblings `key(label)`. */
-export function computedFor(def: CompiledDefinition, parts: string[], value: unknown): { label: string; value: number }[] {
+/** Computed values for one concrete path, as projection siblings `key(label)`; `parent` is the object holding it (formulas may read siblings). */
+export function computedFor(def: CompiledDefinition, parts: string[], value: unknown, parent?: Siblings): { label: string; value: number }[] {
   if (typeof value !== 'number' || !def.computed) return [];
   const out: { label: string; value: number }[] = [];
   for (const [pattern, rule] of Object.entries(def.computed)) {
     if (!matches(pattern, parts)) continue;
-    const result = runFormula(rule.formula, value);
+    const result = runFormula(rule.formula, value, parent);
     if (result !== undefined) out.push({ label: rule.label, value: result });
   }
   return out;
@@ -37,7 +49,8 @@ export function computeAll(def: CompiledDefinition, state: LogicalState): Record
   const out: Record<string, { label: string; value: number }[]> = {};
   for (const pattern of Object.keys(def.computed ?? {})) {
     for (const found of expand(state.data, pattern)) {
-      const values = computedFor(def, found.parts, found.value);
+      const parent = found.parts.slice(0, -1).reduce<any>((v, k) => v?.[k], state.data);
+      const values = computedFor(def, found.parts, found.value, parent && typeof parent === 'object' ? parent : undefined);
       if (values.length) out[pointer(found.parts)] = values;
     }
   }
@@ -273,6 +286,28 @@ export function listWarnings(def: CompiledDefinition, state: LogicalState, isDor
   return lines;
 }
 
+/**
+ * 配图: entities whose image prompt is switched on but still empty (typically those created before 配图 was turned
+ * on). Named every turn until written, so the model fills them in without being told to rewrite anything else.
+ */
+export function imageReminder(def: CompiledDefinition, state: LogicalState, isDormant: (parts: string[]) => boolean): string[] {
+  const fields = ((def.display as { images?: { path: string; owner: string }[] } | undefined)?.images ?? []);
+  const missing: string[] = [];
+  for (const f of fields) {
+    const field = f.path.split('.').at(-1)!;
+    for (const found of expand(state.data, f.owner)) {
+      if (!found.value || typeof found.value !== 'object' || Array.isArray(found.value)) continue;
+      const prompt = (found.value as Record<string, unknown>)[field];
+      if (typeof prompt === 'string' && prompt.trim()) continue;
+      if (isDormant([...found.parts, field])) continue;
+      missing.push('@' + found.parts.at(-1) + '.' + field);
+    }
+  }
+  if (!missing.length) return [];
+  const MAX = 12, shown = missing.slice(0, MAX);
+  return [`【配图】这些实体还没有生图提示词：${shown.join('、')}${missing.length > MAX ? ` 等 ${missing.length} 个` : ''}。请在本次更新中用 $set 写上（英文 tags，逗号分隔，只描述画面内容）。`];
+}
+
 /* ---------- declarative projection ---------- */
 
 function valueAt(data: Data, path: string): unknown { return at(data, path.split('.'), false); }
@@ -366,7 +401,7 @@ export function isSafeHttpOrMediaUrl(value: unknown, kind: 'image' | 'audio'): v
 
 export interface BgmSelection { track?: BgmTrack; url?: string; source: 'place' | 'region' | 'mood' | 'none'; mood?: string; place?: string }
 /** Pick music: current place → ancestor regions → library tracks matching the scene mood. */
-export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[] = []): BgmSelection {
+export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[] = [], options: { seed?: number; moodPool?: BgmTrack[] } = {}): BgmSelection {
   const spec = def.bgm;
   if (!spec) return { source: 'none' };
   const library = [...(spec.library ?? []), ...extra];
@@ -389,11 +424,11 @@ export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[
   }
   const mood = spec.mood ? valueAt(state.data, spec.mood) : undefined;
   if (typeof mood === 'string') {
-    const tracks = library.filter(t => t.moods.includes(mood) && isSafeMediaUrl(t.url, 'audio'));
+    const tracks = (options.moodPool ? [...(spec.library ?? []), ...options.moodPool] : library).filter(t => t.moods.includes(mood) && isSafeMediaUrl(t.url, 'audio'));
     if (tracks.length) {
-      // Stable choice per mood, so re-renders do not reshuffle the music.
+      // Stable choice per mood (and seed), so re-renders do not reshuffle the music.
       let h = 0; for (const c of mood) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-      const track = tracks[h % tracks.length]!;
+      const track = tracks[(h + (options.seed ?? 0)) % tracks.length]!;
       return { track, url: track.url, source: 'mood', mood };
     }
   }

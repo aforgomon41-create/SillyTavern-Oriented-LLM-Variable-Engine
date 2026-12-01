@@ -65,7 +65,7 @@ export interface DefinitionSnapshot {
   books: string[];
   digest: string;
 }
-export type ComputedFormula = 'wodTranscend' | 'dndModifier' | ((value: number) => number);
+export type ComputedFormula = 'wodTranscend' | 'dndModifier' | 'cocHpMax' | 'cocMpMax' | 'cocSanMax' | ((value: number, parent?: Record<string, unknown>) => number);
 export interface ComputedRule { label: string; formula: ComputedFormula }
 export interface StampRule { field: string; text: string }
 export type ProjectionRule =
@@ -81,6 +81,8 @@ export interface DisplaySpec { labels?: Record<string, string>; spoiler?: Record
 export interface Definition {
   id: string;
   version: string;
+  /** Name shown to the player (not part of the fingerprint). */
+  label?: string;
   schema: ZodType;
   runtimeBindings?: DefinitionBindings;
   outputSchema?: ZodType;
