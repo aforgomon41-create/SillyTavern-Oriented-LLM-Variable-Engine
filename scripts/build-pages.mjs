@@ -13,10 +13,9 @@ let commit = process.env.GITHUB_SHA || '';
 if (!commit) {
   try { commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); } catch { commit = 'local'; }
 }
-const repoSlug = process.env.GITHUB_REPOSITORY || '';
-const repoUrl = repoSlug
-  ? `https://github.com/${repoSlug}`
-  : String(pkg.repository?.url ?? '').replace(/^git\+/, '').replace(/\.git$/u, '');
+const rawRepoUrl = String(pkg.repository?.url ?? '').replace(/^git\+/, '').replace(/\.git$/u, '');
+const repoSlug = process.env.GITHUB_REPOSITORY || rawRepoUrl.match(/github\.com\/([^/]+\/[^/]+)$/u)?.[1] || '';
+const repoUrl = repoSlug ? `https://github.com/${repoSlug}` : rawRepoUrl;
 
 const siteDir = '_site';
 await rm(siteDir, { recursive: true, force: true });
@@ -32,10 +31,16 @@ const meta = JSON.stringify({
   repository: repoUrl,
 }, null, 2) + '\n';
 
-for (const target of [`${siteDir}/latest`, `${siteDir}/${version}`]) {
-  await cp('dist', target, { recursive: true });
-  await writeFile(`${target}/version.json`, meta);
-}
+// Exclude .map files and keep a single `latest/` tree so the published `gh-pages` branch stays well under jsDelivr's 50 MB tarball limit.
+const latestDir = `${siteDir}/latest`;
+await cp('dist', latestDir, {
+  recursive: true,
+  filter: src => !src.endsWith('.map'),
+});
+await writeFile(`${latestDir}/version.json`, meta);
+
+const jsdelivrFastBase = repoSlug ? `https://testingcf.jsdelivr.net/gh/${repoSlug}@gh-pages/latest/` : '';
+const jsdelivrMainBase = repoSlug ? `https://cdn.jsdelivr.net/gh/${repoSlug}@gh-pages/latest/` : '';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const indexHtml = `<!doctype html>
@@ -46,7 +51,7 @@ const indexHtml = `<!doctype html>
   <title>SOLVE · Latest Import</title>
   <style>
     :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { max-width: 780px; margin: 40px auto; padding: 0 20px; line-height: 1.6; }
+    body { max-width: 820px; margin: 40px auto; padding: 0 20px; line-height: 1.6; }
     pre { padding: 14px; border-radius: 8px; overflow-x: auto; background: rgba(127,127,127,.14); }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
     .meta { opacity: 0.78; font-size: 0.92em; }
@@ -57,21 +62,28 @@ const indexHtml = `<!doctype html>
   <h1>SOLVE 在线 Import 分发</h1>
   <p class="meta">当前版本：<strong>${esc(version)}</strong> · Commit：<code>${esc(commit.slice(0, 7))}</code> · 许可：AGPL-3.0-only${repoUrl ? ` · <a href="${esc(repoUrl)}">对应源码</a>` : ''}</p>
 
-  <h2>一行 Import（官方数据结构，恒指向最新）</h2>
-  <pre><code id="auto-snippet"></code></pre>
-  <button type="button" data-copy="auto-snippet">复制</button>
+  <h2>jsDelivr 恒定最新版（推荐，无需额外开启 Pages）</h2>
+  <pre><code id="cdn-fast-auto">${esc(jsdelivrFastBase ? `import '${jsdelivrFastBase}auto.js';` : '')}</code></pre>
+  <button type="button" data-copy="cdn-fast-auto">复制 testingcf.jsdelivr.net 一行导入</button>
 
-  <h2>动态 Import（自定义结构，恒指向最新）</h2>
-  <pre><code id="dynamic-snippet"></code></pre>
-  <button type="button" data-copy="dynamic-snippet">复制</button>
+  <pre><code id="cdn-fast-dynamic">${esc(jsdelivrFastBase ? `const { install } = await import('${jsdelivrFastBase}dynamic.js');\nconst SOLVE = await install();` : '')}</code></pre>
+  <button type="button" data-copy="cdn-fast-dynamic">复制 testingcf.jsdelivr.net 动态导入</button>
 
-  <h2>固定版本目录</h2>
-  <p>本次构建同时归档在 <a href="./${esc(version)}/version.json"><code>./${esc(version)}/</code></a>；最新版本信息见 <a href="./latest/version.json"><code>./latest/version.json</code></a>。</p>
+  <p class="meta">国际主节点备用：<code>${esc(jsdelivrMainBase ? `${jsdelivrMainBase}auto.js` : '')}</code></p>
+
+  <h2>GitHub Pages 恒定最新版（同源相对路径）</h2>
+  <pre><code id="pages-auto"></code></pre>
+  <button type="button" data-copy="pages-auto">复制 GitHub Pages 一行导入</button>
+
+  <pre><code id="pages-dynamic"></code></pre>
+  <button type="button" data-copy="pages-dynamic">复制 GitHub Pages 动态导入</button>
+
+  <p class="meta">当前版本元信息：<a href="./latest/version.json"><code>./latest/version.json</code></a></p>
 
   <script>
     const base = new URL('./latest/', location.href).href;
-    document.getElementById('auto-snippet').textContent = \`import '\${base}auto.js';\`;
-    document.getElementById('dynamic-snippet').textContent =
+    document.getElementById('pages-auto').textContent = \`import '\${base}auto.js';\`;
+    document.getElementById('pages-dynamic').textContent =
       \`const { install } = await import('\${base}dynamic.js');\\nconst SOLVE = await install();\`;
     for (const btn of document.querySelectorAll('[data-copy]')) {
       btn.addEventListener('click', async () => {
@@ -87,4 +99,4 @@ const indexHtml = `<!doctype html>
 `;
 
 await writeFile(`${siteDir}/index.html`, indexHtml);
-console.log(`已生成 GitHub Pages 站点目录 _site/（latest 与 ${version}，commit ${commit.slice(0, 7)}）。`);
+console.log(`已生成 gh-pages 发布目录 _site/latest（排除 *.map，commit ${commit.slice(0, 7)}）。`);

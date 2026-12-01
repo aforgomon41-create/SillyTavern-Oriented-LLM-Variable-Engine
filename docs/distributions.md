@@ -35,15 +35,17 @@ await SOLVE.register({
 import 'https://aforgomon41-create.github.io/sillytavern-kami-preset/solve/dist/0.9.0-preview.1/auto.js';
 ```
 
-如需**恒指向最新版本**的链接，可在自己的 GitHub 仓库/Fork 开启 GitHub Pages（`Settings › Pages › Build and deployment › Source` 选择 **GitHub Actions**）。仓库内置的 `.github/workflows/pages.yml` 会在每次推送到 `main` 或打 `v*` 标签时自动构建并发布完整 `dist/` 到 `/latest/`（同时归档当前版本号目录）：
+如需**恒指向最新版本**的链接，仓库内置的 `.github/workflows/pages.yml` 会在每次推送到 `main` 或打 `v*` 标签时自动构建并发布完整 `dist/`（排除 `*.map` 以控制在 jsDelivr 50 MB 限制内）到 `gh-pages` 分支的 `latest/` 目录。可通过 jsDelivr 直接使用（或将 GitHub Pages 的来源设为 `gh-pages` 分支根目录）：
 
 ```js
-// 一行导入（恒指向最新）
-import 'https://<你的GitHub用户名>.github.io/<仓库名>/latest/auto.js';
+// 一行导入（恒指向最新，推荐 domestic/Cloudflare 节点）
+import 'https://testingcf.jsdelivr.net/gh/<你的GitHub用户名>/<仓库名>@gh-pages/latest/auto.js';
 
 // 动态导入（恒指向最新）
-const { install } = await import('https://<你的GitHub用户名>.github.io/<仓库名>/latest/dynamic.js');
+const { install } = await import('https://testingcf.jsdelivr.net/gh/<你的GitHub用户名>/<仓库名>@gh-pages/latest/dynamic.js');
 ```
+
+> 国际主节点可替换为 `https://cdn.jsdelivr.net/gh/...`；若开启了 GitHub Pages（`Deploy from a branch -> gh-pages / (root)`），也可直接使用 `https://<你的GitHub用户名>.github.io/<仓库名>/latest/auto.js`。
 
 `auto.js` 加载 SOLVE，并把官方数据结构绑定到脚本运行时打开的那张卡（必须放在角色脚本里，玩家要在酒馆助手里允许这张卡的脚本）。卡的描述或世界书里写上 `{{solve_SOP}}`、`{{solve_schema}}`、`{{solve_guide}}`、`{{solve_toon}}`，模型才能看到操作说明、数据结构和变量（不写时 SOLVE 自动注入，见设置 › 变量更新 › 提示词注入）。要用自己的结构就改用上面的 `dynamic.js`。
 
