@@ -33,6 +33,15 @@ npm run test:release
 
 GitHub 工作流分别在 Linux/Windows 执行同一流程并保存构建产物。它只读仓库，不连接 localhost 酒馆、不调用模型、不自动公开发布。工作流是否真实运行通过必须查看远程结果，本地成功不能替代远程 CI。
 
+## 推送与在线发布（每版收尾必做）
+
+每个版本或里程碑完成并合并到 `main` 后（除非用户明确要求暂缓推送或发布），收尾阶段必须完成以下步骤：
+
+1. 执行 `npm run check:portable`、`npm run build:pages`、`npm run package`、`npm run test:release` 且全部通过。
+2. 执行 `git push origin main`；如本次发布了新版本号并创建新的 `v*` 标签，一并推送新标签（不要覆盖既有旧标签）。
+3. 按 `.github/workflows/pages.yml` 将 `_site/`（含 `latest/` 和 `kernel-v1/`，不含 `*.map`）推送到 `gh-pages` 孤儿分支，并刷新 jsDelivr 对 `latest/`、`kernel-v1/` 及 `index.html` 的缓存。
+4. 核对远端 jsDelivr 的 `kernel-v1/kernel-manifest.json`（`sha256`、`bytes`）与 `latest/version.json`（`shortCommit`）同本地一致，并在交付说明中标注 GitHub Actions 工作流（`check.yml` / `pages.yml`）运行情况。
+
 ## 正式发布前
 
 0.8.4-preview.2 的页面主流程及环境恢复已有记录，0.9.0-dev.8 也已有独立环境下的作者入口、长聊天与缓存实机记录。维护者按拟发布范围核对对应版本的证据，并确认剩余事项。提交源码后，再建立与版本一致的标签和 Release，上传安装包与校验清单，并核对源码归档和对应提交。[当前状态](implementation-status.md) · [验证记录](verification.md)

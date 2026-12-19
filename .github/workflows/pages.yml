@@ -41,7 +41,10 @@ jobs:
           git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages:gh-pages
       - name: Purge jsDelivr cache
         run: |
-          for f in auto.js dynamic.js runtime.js debug-inline.html version.json; do
+          for f in auto.js dynamic.js runtime.js debug-inline.html version.json kernel.min.js kernel-manifest.json kernel-loader.min.js; do
             curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/latest/${f}" >/dev/null || true
+          done
+          for f in kernel.min.js kernel-manifest.json kernel-loader.min.js version.json; do
+            curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/kernel-v1/${f}" >/dev/null || true
           done
           curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/index.html" >/dev/null || true
