@@ -1,3 +1,5 @@
+import { DEFAULT_BLOCK_TAGS, type NamespaceBlockTags } from '../parser.js';
+
 /**
  * 独立操作模型: how SOLVE asks a model for the operations of a reply, from ⚙ 设置 › 变量更新 (this browser).
  *   · 与当前连接相同 — the tavern's current connection (generateRaw)
@@ -5,7 +7,7 @@
  *   · 自定义 API — any OpenAI-compatible endpoint, sent through the tavern's server (most relays refuse cross-origin
  *     calls from the browser), the key going along as a request header and never stored on the server.
  */
-import { UPDATE_PREFS } from './inject.js';
+export const UPDATE_PREFS = 'solve.update.v1';
 
 export interface OperatorPrefs {
   mode?: 'in-band' | 'out-of-band';
@@ -75,9 +77,9 @@ function viaTavern(scope: any, api: OperatorPrefs['api']) {
 }
 
 /** The request used for 独立操作模型 and 单独生成变量. */
-export function operatorRequest(scope: any, prefs = readOperatorPrefs(scope)): OperatorRequest {
+export function operatorRequest(scope: any, prefs = readOperatorPrefs(scope), blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): OperatorRequest {
   const ctx = scope.SillyTavern.getContext();
-  const system = 'You update game variables. Read the instructions and the latest reply, then output only the <solve_operate> block. Do not continue the story.';
+  const system = `You update game variables. Read the instructions and the latest reply, then output only the <${blockTags.model}> block. Do not continue the story.`;
   if (prefs.source === 'profile' && prefs.profileId) {
     return async (prompt, signal) => {
       const service = ctx.ConnectionManagerRequestService;

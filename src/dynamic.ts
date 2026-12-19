@@ -6,6 +6,12 @@ import type { Carrier } from './host/install.js';
 export async function install(options: { kind?: Exclude<Carrier, 'native'> } = {}) {
   const host = hostWindow();
   if (!host.document || !host.SillyTavern?.getContext) throw new Error('请从酒馆助手脚本中加载SOLVE');
+  if (host.__SOLVE_KERNEL__ && host.__SOLVE_KERNEL__.abiVersion !== 1) {
+    throw Object.assign(
+      new Error(`页面已加载不兼容主版本的 SOLVE Kernel（当前 ABI v${host.__SOLVE_KERNEL__.abiVersion} / ${host.__SOLVE_KERNEL__.version}，需要 ABI v1），请统一主版本后刷新页面`),
+      { code: 'KERNEL_ABI_INCOMPATIBLE' },
+    );
+  }
   let disposed = false;
   let lease: ReturnType<ReturnType<typeof import('./host/install.js').installRuntime>['use']> | undefined;
   const abort = new AbortController();

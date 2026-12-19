@@ -70,8 +70,8 @@ export async function readWorldInfoSelection(context: () => HostContext, input: 
 }
 
 export async function prepareWorldInfoDefinition(base: Definition, context: () => HostContext, selection: WorldInfoSelection,
-  fetcher: typeof fetch = fetch, signal?: AbortSignal): Promise<CompiledDefinition> {
-  const saved = context().chatMetadata.solve;
+  fetcher: typeof fetch = fetch, signal?: AbortSignal, storageKey = 'solve'): Promise<CompiledDefinition> {
+  const saved = context().chatMetadata[storageKey];
   if (saved?.authoring) return restoreDefinitionSnapshot(base, saved.authoring, saved.definitionHash);
   if (saved?.definitionHash) fail('DEFINITION_SNAPSHOT_MISSING', '旧聊天没有固定世界书声明，请先注册它的原作者定义');
   const snapshot = await readWorldInfoSelection(context, selection, fetcher, signal);

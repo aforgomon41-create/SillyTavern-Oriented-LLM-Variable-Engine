@@ -1,5 +1,46 @@
 # SOLVE 引擎与调试面板验证记录
 
+## 2026-12-20 SOLVE Kernel v1 无头微内核与多命名空间拆分（`feat/kernel-v1`）
+
+基线：`0.9.0-preview.1`（`main` @ `7b39ce5`），分支：`feat/kernel-v1`（未合入 `main`），环境：Node.js v22.19.0、Windows PowerShell。
+
+### 自动检查与构建命令结果
+
+| 命令 | 结果 | 关键指标 |
+| --- | --- | --- |
+| `npm run check:portable` | 通过 | `tsc --noEmit` 0 错误；**298/298** 测试通过（既有 291 项 + Kernel v1 专项 7 项）；全载体与 Kernel 构建通过；`scripts/test-bundle.mjs`（含 `kernel-manifest.json` 摘要校验与裁剪后 `zod` 运行时冒烟）通过 |
+| `npm run build:pages` | 通过 | 生成 `_site/latest/` 与锁主版本 `_site/kernel-v1/`（均含 `kernel.min.js`、`kernel-manifest.json`、`kernel-loader.min.js` 及 `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.txt`/`SOURCE_CODE.md`） |
+| `npm run package` + `npm run test:release` | 通过 | 版本、三载体、Kernel 产物、源码归档一致性、CRC、SHA-256 校验和与确定性全部通过 |
+
+### Kernel v1 产物实测体积
+
+| 产物 | 未压缩（字节） | gzip（字节） | 预算上限 | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| `dist/kernel.min.js` | 401,339 | 121,749 | 122,880（120 KB） | `3f6dc6112150edbe17c512968cfdedb2237dad7494793213c9cc451b55a7e032` |
+| `dist/kernel-loader.min.js` | 4,871 | 2,251 | 4,096（4 KB） | — |
+
+说明：首次构建 `kernel.min.js` gzip 为 187,763 B，经 esbuild metafile 定位到 `zod/v4/locales/*`（64 个语言包占 263,831 B）以及 `src/kernel-engine.ts` 重导出了 `structure.ts`、`interact.ts` 与 BGM 工具。通过新增 `scripts/kernel-build-plugin.mjs`（仅作用于 `kernel.min.js`，裁剪未使用的语言包与 JSON-Schema/核心 barrel，并在 `build.mjs` 断言命中计数）并将上述上层导出移回 `src/index.ts` 后，gzip 降至 **121,749 B**（保留 1,131 B 余量），未放宽阈值，且所有完整载体保持不变。
+
+### 审计修复项（P0 + P1 + P2）
+
+- **P0-1**：`src/kernel-loader.ts` 在宿主 `scope.document.head` 通过 `<script type="module">` 执行 Blob URL（避免助手 `iframe` 卸载冻结闭包/定时器），仅无 DOM 时回退 `import()`。
+- **P0-2**：`rebindSwipeDeletionNamespace` 保留格式 3 紧凑 `ref` 与非枚举元数据；`adapter.binding()` 已绑定时不抹除 `ref`；`pack()` 在克隆副本中剔除兄弟格式 3 命名空间未提交的空 stub；`processMessage()` 在 `blockTags: false && mode === 'in-band'` 时早退避免污染 `extra[key]`。
+- **P0-3**：新增 `KERNEL_RELEASE_FULL`，使 `native: true` 下显式 `SOLVE.uninstall()` 完整销毁 `'solve'` 会话并注销 7 个宏，同时保留兄弟命名空间。
+- **P0-4**：`/api/chats/save` 联合护栏实时校验 `ctx.chatId === body.file_name`，`validateNativeSave` 遇聊天切换 `STALE_BINDING` 静默放行而不误标脏或阻断保存，保存后回读改用存活控制器。
+- **P1/P2**：同命名空间多租约通过 `Proxy` 绑定默认 `owner` 并在 `dispose()` 注销；修复 `solve_generation_interceptor` 重复记录 `REQUEST_UNTRACKED`；无头命名空间跳过 `GENERATION_STARTED`/`GENERATION_ENDED` 渲染等待与冗余 `saveChat()`；`upgradeToFull` 去重触发 hook 并继承 `fullDebugger`，完整载体立即挂载 `fetch` 与拦截器；`kernel-loader.ts` 校验同源 manifest URL、以原始 `Uint8Array` 缓存并透传 `scope.indexedDB`/`scope.crypto`；`runDeleted()` 空值保护与 `operator` 透传自定义 `blockTags`；`IndexedDbCache` 新 `'solve'` 元数据显式标记 `namespace: 'solve'` 并在清理时保护其他命名空间键；`dynamic.ts` 前置抛出 `KERNEL_ABI_INCOMPATIBLE`；`openNamespace` 补齐 `enableStatusBar`/`enableLauncher` 冲突校验；`kernel-build-plugin.mjs` 增加命中计数 sink 断言。
+
+### 新增 7 项专项测试（`tests/kernel.test.ts`）
+
+1. 无 UI 依赖与体积 / manifest 守卫（带 AGPL banner 内存构建、插件命中计数断言、metafile 禁入检查、`kernel.min.js` gzip ≤ 120 KB、`kernel-loader.min.js` gzip ≤ 4 KB、`kernel-manifest.json` 摘要一致）。
+2. 双命名空间并发写入与保存回读（`'solve'` + `'kami'` 共享 `solve-kernel:${file_name}` 锁、`binding()` 保留格式 3 `ref`、未提交 stub 不泄漏、JSON/gzip 原生保存不丢失第三方字段、未绑定聊天与群聊不阻断、切聊天不抛 `STALE_BINDING`、清空 `'kami'` 被 `ARCHIVE_OWNERSHIP` 拦截）。
+3. 双命名空间 Swipe 切换与单次位移删除（仅挂载 1 个 `MESSAGE_SWIPE_DELETED` 监听，`message.variables` 仅位移一次，双方存活 Swipe 的格式 3 `ref`、`headId`、`nativeIndex` 与第三方槽位完全对齐）。
+4. 双顺序启动竞态与 `upgradeToFull`（先完整 SOLVE 后 Loader 零下载复用；先 Kernel 打开 `'kami'` 后完整 SOLVE 原地热接管保留活跃控制器与缓存且重复调用仅触发一次 hook；并发 `loadSolveKernel` 合并为单次远端拉取并通过 `document.head` 注入；离线 IDB 缓存命中、跨源 manifest URL 与 SHA-256 校验失败回退备源）。
+5. ABI 握手与跨主版本 / 冲突校验（同主版本复用、跨主版本 `KERNEL_ABI_INCOMPATIBLE`、`RUNTIME_COLLISION`、`NAMESPACE_STORAGE_CONFLICT`、`BLOCK_TAG_CONFLICT`、`enableStatusBar`/`enableLauncher` `NAMESPACE_OPTION_CONFLICT`）。
+6. `scope: 'all-chats'` 与无头零干扰验证（跨角色自动绑定、群聊跳过、同优先级多定义报 `AMBIGUOUS_DEFINITION`、禁用 gate 不写 `kami_off`；忙态零等待、零 `toastr`、零正文改写、零宏污染、`GENERATION_STARTED`/`ENDED` 零冗余 `saveChat()` 与零空 `extra['kami']`、`waitBeforeRequest: false` + 自定义标签单次记录 `REQUEST_UNTRACKED`，而 `'solve'` 保留 7 宏、`toastr.warning` 与默认行为）。
+7. 单命名空间 `dispose()` 与 `IndexedDbCache` 清理隔离（释放 `'kami'` 不影响 `'solve'` 7 宏与钩子；非 `native` 全部释放后恢复 `fetch` 并移除拦截器与监听；`native: true` 下 `SOLVE.uninstall()` 清理 `'solve'` 且保留 `'kami'`；同命名空间多租约 `dispose()` 仅注销本租约 `owner`；同 `sessionId` 键隔离、`solve` 无前缀零迁移、带冒号 `sessionId` 隔离与 `clearSnapshots()` 严格按命名空间隔离）。
+
+尚未覆盖：真实 SillyTavern 1.19.x 浏览器页面内双命名空间联调、远端 jsDelivr CDN 实网加载与离线缓存二次启动实测。
+
 ## 2026-11-08 官方数据结构与引擎新能力（claude/dev）
 
 环境：本机测试酒馆 SillyTavern 1.19.0 + 酒馆助手 4.11.3，假模型（卡密预设仓库 `test/mock-llm/server.mjs`）按脚本排队回复；SOLVE 以原生扩展安装（dist 复制到 third-party/solve）。脚本 `scripts/live-official.mjs` 创建随机命名的测试角色，通过真实发送消息、生成、保存、刷新和重新生成完成检查，结束后删除角色及聊天。

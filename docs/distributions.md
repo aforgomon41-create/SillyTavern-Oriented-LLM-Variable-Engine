@@ -8,6 +8,39 @@
 | 一行 Import | dist/auto.js | 同上；角色脚本里一行导入，这张卡的新聊天默认选官方数据结构 |
 | 卡内单文件 | dist/embedded.js | 完整文件内容放进角色卡的酒馆助手脚本，再追加作者定义 |
 | 原生扩展 | manifest.json 与 index.js | 整个 dist 复制到独立的酒馆扩展目录 |
+| 无头微内核（Kernel v1） | dist/kernel.min.js + kernel-manifest.json + kernel-loader.min.js | 外部通用预设等无头调用方按主版本锁定远程加载，或零下载复用页面已有内核 |
+
+## 无头微内核（SOLVE Kernel v1）
+
+面向不需要状态栏、调试面板、BGM、提示词注入与官方结构的外部调用方（例如通用预设）。详见 [Kernel v1 需求与架构规范](kernel-v1-requirements.md)。
+
+- `dist/kernel.min.js`：ESM、`minify: true`、ES2022，经 `scripts/kernel-build-plugin.mjs`（构建期校验插件命中计数，避免 `zod` 升级后静默失效）仅在 `kernel.min.js` 中裁剪 `zod@4.6.7` 的未使用部分——**保留** `z.locales.en` 与核心校验 API，**不含** 非英语 `z.locales.*`、`z.toJSONSchema` / `z.fromJSONSchema`、`z.iso`、`z.compile` 与 `z.core` barrel（所有完整载体仍保留完整 `zod`）；并通过 esbuild metafile 强断言不含 `react` / `react-dom` / `radix-ui` / `lucide-react` / `@xyflow/react` / `@dagrejs/dagre` / `@dnd-kit/` / `json-edit-react` / `src/ui/` / `src/debug/` / `src/official/` 等模块（`0.9.0-preview.1` 实测 401,339 B，gzip **121,749 B / 118.90 KB ≤ 120 KB**）。
+- `dist/kernel-manifest.json`：记录 `abiVersion`（1）、`abiMinor`（0）、`version`、`url`、`sha256`、`bytes`、`gzipBytes` 与 `generatedAt`。
+- `dist/kernel-loader.min.js`：轻量远程加载器参考实现（4,871 B，gzip **2,251 B ≤ 4 KB**），提供已有内核零下载复用、并发合并（`__SOLVE_KERNEL_LOADING__`）、宿主 realm `<script type="module">` 注入（防助手 `iframe` 卸载冻结）、主备 CDN 与同源 manifest URL 校验、WebCrypto SHA-256 校验与原始字节 IndexedDB 离线缓存。
+
+`npm run build:pages` 会将上述产物同步输出到 `_site/latest/` 和锁主版本目录 `_site/kernel-v1/`（含 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.md`）：
+
+```js
+// 推荐通过锁主版本的 Loader 接入（页面已装完整 SOLVE 时自动零下载复用）
+const { loadSolveKernel } = await import(
+  'https://testingcf.jsdelivr.net/gh/<你的GitHub用户名>/<仓库名>@gh-pages/kernel-v1/kernel-loader.min.js'
+);
+const kernel = await loadSolveKernel();
+
+const lease = kernel.openNamespace('my_preset', {
+  kind: 'external',
+  scope: 'all-chats',       // 通用预设对所有单角色聊天生效（群聊仍跳过）
+  macroPrefix: false,       // 不注册全局宏
+  blockTags: false,         // 不扫描/隐藏/改写正文块，经 submit() 显式提交
+  waitBeforeRequest: false, // 不拖慢主对话生成
+  toastWarnings: false,     // 不弹 SOLVE toastr 警告
+  enableGate: false,        // 不弹「选择数据结构」，不写 *_off
+  enableStatusBar: false,
+  enableLauncher: false,
+});
+```
+
+默认命名空间 `'solve'` 保留给完整载体与既有 `window.SOLVE` / `window.__SOLVE_RUNTIME_V1__` 门面（零迁移兼容）。若无头内核先加载并打开外部命名空间、完整 SOLVE 后启动，完整载体将调用 `kernel.upgradeToFull({ debugger, native })` 原地热接管挂载 Layer 1A，不会 `teardown()` 中断已有外部命名空间。
 
 ## 动态 Import
 

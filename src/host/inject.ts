@@ -9,7 +9,8 @@ import { schemaText } from '../schema-text.js';
 import { INJECT_DEFAULTS, INJECTS, injected, type InjectKey, type InjectPosition, type InjectPrefs } from '../ui/statusbar/inject.js';
 import type { SillyTavernController } from './controller.js';
 
-export const UPDATE_PREFS = 'solve.update.v1';
+import { UPDATE_PREFS } from './operator.js';
+export { UPDATE_PREFS };
 // The tavern joins prompts of the same place in key order: numbered keys keep 操作说明 → 数据结构 → 指南 → 变量 → 反馈.
 const KEY = (k: InjectKey) => `solve_inject_${INJECTS.findIndex(x => x.key === k) + 1}_${k}`;
 // SillyTavern extension_prompt_types / extension_prompt_roles

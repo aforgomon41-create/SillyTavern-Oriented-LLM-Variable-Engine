@@ -7,6 +7,7 @@ import { schemaText } from './schema-text.js';
 import { projectFacets } from './facets.js';
 import type { CompiledDefinition, Feedback, Json, LogicalState, View } from './types.js';
 import { applyProjectionRules, computedFor, imageReminder, listWarnings, migrationText, presetText } from './features.js';
+import { DEFAULT_BLOCK_TAGS, type NamespaceBlockTags } from './parser.js';
 
 export interface ProjectionOptions { view?: View; paths?: string[] }
 export function project(def: CompiledDefinition, state: LogicalState, options: ProjectionOptions = {}): Json {
@@ -68,10 +69,12 @@ export function guide(def: CompiledDefinition, state: LogicalState, tag?: string
   return [tag ? '' : def.guide ?? '', ...Object.entries(def.modules ?? {}).filter(([name]) => (!tag || tag === name) && isModuleEnabled(def, state, name)).map(([, m]) => m.guide ?? ''), ...selectGuides(def, state, tag), ...engine].filter(Boolean).join('\n');
 }
 /** How to write operations, for the model: every operator with its argument shape, the execution rules and an example. */
-export function sop(): string {
+export function sop(blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string {
+  const modelTag = blockTags.model;
+  const mutualTag = blockTags.mutual ?? `${blockTags.model}_mutual`;
   return [
     '## SOLVE 变量操作说明',
-    '变量有变化时，在回复末尾输出唯一一个 <solve_operate>…</solve_operate>，里面是 JSON：一个操作对象，或按顺序执行的操作对象数组。只写本回合实际发生的变化；没有变化可以不输出。<solve_mutual_operate> 记录的是玩家在状态栏里的操作，不要自己写。',
+    `变量有变化时，在回复末尾输出唯一一个 <${modelTag}>…</${modelTag}>，里面是 JSON：一个操作对象，或按顺序执行的操作对象数组。只写本回合实际发生的变化；没有变化可以不输出。<${mutualTag}> 记录的是玩家在状态栏里的操作，不要自己写。`,
     '',
     '### 路径',
     '- 键名用 . 连接。已有的实体用 @ID 开头，不管它放在哪里：@lena.condition、@lena.items.cowrie.count。不属于实体的数据从根写起：meta.weather。新建实体写集合路径：characters.lena。',
@@ -102,37 +105,49 @@ export function sop(): string {
     '',
     '### 示例',
     '一个回复末尾的操作块：先新建地点、角色和货币（字段写全），再在后面的对象里引用它们。ID、名字和字段只为说明写法，实际按「数据结构」和当前变量写。',
-    '<solve_operate>',
+    `<${modelTag}>`,
     '[',
     '  {"$createEntity": {"places.harbor": {"name": "灰港", "kind": "地点", "desc": "雾气终年不散的旧港口"}, "characters.lena": {"name": "莉娜", "role": "主要配角", "age": "二十出头", "intro": "港口的走私船长，消息灵通，嘴硬心软", "tags": ["船长", "走私者"], "appearance": "短发，旧皮甲，腰间别着弯刀", "condition": "刚从追捕中脱身"}, "items.cowrie": {"name": "贝币", "type": "货币", "desc": "港口通用的贝壳货币"}}},',
     '  {"$set": {"meta.location": "harbor", "meta.weather": "暴雨", "@lena.condition": "左臂流血", "@lena.items.cowrie": {"count": 30}}, "$push": {"meta.present": "lena"}},',
     '  {"$inc": {"@lena.items.cowrie.count": -5}}',
     ']',
-    '</solve_operate>',
+    `</${modelTag}>`,
   ].join('\n');
 }
 export interface MacroRegistry { registerMacro(name: string, options: Record<string, unknown>): unknown; unregisterMacro?(name: string): unknown }
+export interface RegisterMacrosOptions { prefix?: string | false; blockTags?: NamespaceBlockTags }
 /** `silent`: another model writes the operations (out-of-band), so the instructions for writing them stay empty. */
-export function registerMacros(registry: MacroRegistry, read: () => { definition: CompiledDefinition; state: LogicalState; feedback: Feedback[] }, silent: () => boolean = () => false): () => void {
-  const names = ['solve_toon', 'solve_json', 'solve_val', 'solve_SOP', 'solve_schema', 'solve_guide', 'solve_feedback'];
+export function registerMacros(
+  registry: MacroRegistry,
+  read: () => { definition: CompiledDefinition; state: LogicalState; feedback: Feedback[] },
+  silent: () => boolean = () => false,
+  options: RegisterMacrosOptions = {},
+): () => void {
+  if (options.prefix === false) return () => {};
+  const prefix = options.prefix ?? 'solve';
+  const blockTags = options.blockTags ?? DEFAULT_BLOCK_TAGS;
+  const toonName = `${prefix}_toon`, jsonName = `${prefix}_json`, valName = `${prefix}_val`;
+  const sopName = `${prefix}_SOP`, schemaName = `${prefix}_schema`, guideName = `${prefix}_guide`, feedbackName = `${prefix}_feedback`;
+  const names = [toonName, jsonName, valName, sopName, schemaName, guideName, feedbackName];
+  const silentNames = new Set([sopName, schemaName, guideName, feedbackName]);
   for (const name of names) {
     const registered = registry.registerMacro(name, {
-      category: 'solve', unnamedArgs: [{ name: 'selector', optional: true }],
-      description: 'SOLVE 已归档状态',
+      category: prefix, unnamedArgs: [{ name: 'selector', optional: true }],
+      description: prefix === 'solve' ? 'SOLVE 已归档状态' : `SOLVE (${prefix}) 已归档状态`,
       handler: (ctx: any) => {
-        if (['solve_SOP', 'solve_schema', 'solve_guide', 'solve_feedback'].includes(name) && silent()) return '';
+        if (silentNames.has(name) && silent()) return '';
         // The operation guide does not depend on the state.
-        if (name === 'solve_SOP') return sop();
+        if (name === sopName) return sop(blockTags);
         // Not ready (history needs a replay, chat switching…): output nothing rather than stale state or a broken prompt.
         // The request still goes out; SOLVE tells the player this turn is not tracked.
         let snapshot: ReturnType<typeof read>;
         try { snapshot = read(); } catch { return ''; }
         try {
           const arg = String(ctx.unnamedArgs?.[0] ?? '').trim();
-          if (name === 'solve_schema') return schemaText(snapshot.definition, snapshot.state);
-          if (name === 'solve_guide') return guide(snapshot.definition, snapshot.state, arg || undefined);
-          if (name === 'solve_feedback') return snapshot.feedback.length ? JSON.stringify(snapshot.feedback) : '';
-          if (name === 'solve_val') {
+          if (name === schemaName) return schemaText(snapshot.definition, snapshot.state);
+          if (name === guideName) return guide(snapshot.definition, snapshot.state, arg || undefined);
+          if (name === feedbackName) return snapshot.feedback.length ? JSON.stringify(snapshot.feedback) : '';
+          if (name === valName) {
             const graph = new EntityGraph(snapshot.definition, snapshot.state), parts = graph.resolve(arg);
             if (dormant(snapshot.definition, snapshot.state, parts)) fail('MODULE_DORMANT', '宏不能读取休眠字段');
             for (const [mod, module] of Object.entries(snapshot.definition.modules ?? {})) {
@@ -144,7 +159,7 @@ export function registerMacros(registry: MacroRegistry, read: () => { definition
           }
           const options = ['full', 'narrative', 'operator', ...Object.keys(snapshot.definition.views ?? {})].includes(arg)
             ? { view: arg } : arg ? { paths: arg.split(',').map(p => p.trim()) } : {};
-          return name === 'solve_json' ? toJson(snapshot.definition, snapshot.state, options) : toToon(snapshot.definition, snapshot.state, options);
+          return name === jsonName ? toJson(snapshot.definition, snapshot.state, options) : toToon(snapshot.definition, snapshot.state, options);
         } catch (err) {
           if ((err as { code?: string })?.code === 'MODULE_DORMANT') throw err;
           return '';
