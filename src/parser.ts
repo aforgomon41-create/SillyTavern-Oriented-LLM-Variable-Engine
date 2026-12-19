@@ -3,7 +3,39 @@ import { assertJson, canonical, fail } from './json.js';
 import { OPERATORS } from './engine.js';
 import type { Action, Batch, Commit } from './types.js';
 
-const TAGS = ['solve_operate', 'solve_mutual_operate'] as const;
+export interface NamespaceBlockTags {
+  model: string;
+  mutual?: string;
+}
+
+export const DEFAULT_BLOCK_TAGS: Readonly<Required<NamespaceBlockTags>> = Object.freeze({
+  model: 'solve_operate',
+  mutual: 'solve_mutual_operate',
+});
+
+const BLOCK_TAG_PATTERN = /^[a-z][a-z0-9_]{1,47}$/u;
+
+export function validateBlockTags(tags: NamespaceBlockTags): NamespaceBlockTags {
+  if (!tags || typeof tags.model !== 'string' || !BLOCK_TAG_PATTERN.test(tags.model)) {
+    fail('INVALID_BLOCK_TAG', `模型指令块标签无效：${String(tags?.model ?? '')}`);
+  }
+  if (tags.mutual !== undefined) {
+    if (typeof tags.mutual !== 'string' || !BLOCK_TAG_PATTERN.test(tags.mutual)) {
+      fail('INVALID_BLOCK_TAG', `玩家互操作块标签无效：${String(tags.mutual)}`);
+    }
+    if (tags.mutual === tags.model) {
+      fail('INVALID_BLOCK_TAG', `模型与玩家指令块标签不能相同：${tags.model}`);
+    }
+  }
+  return tags.mutual === undefined ? { model: tags.model } : { model: tags.model, mutual: tags.mutual };
+}
+
+function tagList(blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): Array<{ kind: 'model' | 'mutual'; tag: string }> {
+  const validated = blockTags === DEFAULT_BLOCK_TAGS ? DEFAULT_BLOCK_TAGS : validateBlockTags(blockTags);
+  return validated.mutual
+    ? [{ kind: 'model', tag: validated.model }, { kind: 'mutual', tag: validated.mutual }]
+    : [{ kind: 'model', tag: validated.model }];
+}
 export function parseOperations(text: string): Batch {
   if (text.length > 1_000_000) fail('OPERATIONS_TOO_LARGE', '指令块超过 1 MB');
   let parsed: unknown;
@@ -25,33 +57,40 @@ export function parseOperations(text: string): Batch {
   check(parsed, 0);
   return parsed as Batch;
 }
-export function extractBlocks(text: string): { model?: Batch; mutual?: Batch } {
-  const raw = extractRawBlocks(text);
+export function extractBlocks(text: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): { model?: Batch; mutual?: Batch } {
+  const raw = extractRawBlocks(text, blockTags);
   return { ...(raw.model ? { model: parseOperations(raw.model) } : {}), ...(raw.mutual ? { mutual: parseOperations(raw.mutual) } : {}) };
 }
-export function extractRawBlocks(text: string): { model?: string; mutual?: string } {
+export function extractRawBlocks(text: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): { model?: string; mutual?: string } {
   const out: { model?: string; mutual?: string } = {};
-  for (const tag of TAGS) {
+  const entries = tagList(blockTags);
+  const nestedRe = new RegExp(`</?(?:${entries.map(e => e.tag).join('|')})>`, 'u');
+  for (const { kind, tag } of entries) {
     const opens = [...text.matchAll(new RegExp(`<${tag}>`, 'gu'))];
     const closes = [...text.matchAll(new RegExp(`</${tag}>`, 'gu'))];
     if (!opens.length && !closes.length) continue;
     if (opens.length !== 1 || closes.length !== 1 || opens[0]!.index! >= closes[0]!.index!) fail('INCOMPLETE_BLOCK', `${tag} 必须完整且唯一`);
     const body = text.slice(opens[0]!.index! + tag.length + 2, closes[0]!.index!);
-    if (/<\/?solve_(?:mutual_)?operate>/u.test(body)) fail('NESTED_BLOCK', '操作块不能嵌套');
-    out[tag === 'solve_operate' ? 'model' : 'mutual'] = body;
+    if (nestedRe.test(body)) fail('NESTED_BLOCK', '操作块不能嵌套');
+    out[kind] = body;
   }
   return out;
 }
-function replaceBlocks(text: string, onBlock: (mutual: boolean, body: string) => string): string {
+function replaceBlocks(text: string, onBlock: (mutual: boolean, body: string) => string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string {
   // Linear indexOf scan avoids O(n^2) regex backtracking on repeated unclosed tags.
+  const entries = tagList(blockTags);
+  const modelOpen = `<${entries[0]!.tag}>`, modelClose = `</${entries[0]!.tag}>`;
+  const mutualOpen = entries[1] ? `<${entries[1].tag}>` : undefined;
+  const mutualClose = entries[1] ? `</${entries[1].tag}>` : undefined;
   let out = '', cursor = 0;
   for (;;) {
-    const a = text.indexOf('<solve_operate>', cursor), b = text.indexOf('<solve_mutual_operate>', cursor);
+    const a = text.indexOf(modelOpen, cursor);
+    const b = mutualOpen ? text.indexOf(mutualOpen, cursor) : -1;
     const start = a < 0 ? b : b < 0 ? a : Math.min(a, b);
     if (start < 0) return out + text.slice(cursor);
     const mutual = start === b;
-    const open = mutual ? '<solve_mutual_operate>' : '<solve_operate>';
-    const close = mutual ? '</solve_mutual_operate>' : '</solve_operate>';
+    const open = mutual ? mutualOpen! : modelOpen;
+    const close = mutual ? mutualClose! : modelClose;
     const end = text.indexOf(close, start + open.length);
     if (end < 0) return out + text.slice(cursor);
     out += text.slice(cursor, start) + onBlock(mutual, text.slice(start + open.length, end));
@@ -62,19 +101,33 @@ function replaceBlocks(text: string, onBlock: (mutual: boolean, body: string) =>
  * Display form of a reply: operation blocks hidden, including one still being streamed (no closing tag yet) and a
  * tag cut in half at the end of a stream. Display only: what is executed always needs complete blocks.
  */
-export function hideBlocks(text: string): string {
-  return stripBlocks(text).replace(/<solve_(?:mutual_)?operate>[\s\S]*$/u, '').replace(/<(?:s(?:o(?:l(?:v(?:e(?:_[a-z_]*)?)?)?)?)?)?$/u, '').trimEnd();
+export function hideBlocks(text: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string {
+  const entries = tagList(blockTags);
+  const opens = entries.map(e => `<${e.tag}>`);
+  let out = stripBlocks(text, blockTags);
+  let unclosed = -1;
+  for (const open of opens) {
+    const idx = out.indexOf(open);
+    if (idx >= 0 && (unclosed < 0 || idx < unclosed)) unclosed = idx;
+  }
+  if (unclosed >= 0) out = out.slice(0, unclosed);
+  const lastLt = out.lastIndexOf('<');
+  if (lastLt >= 0) {
+    const tail = out.slice(lastLt);
+    if (opens.some(open => open.startsWith(tail))) out = out.slice(0, lastLt);
+  }
+  return out.trimEnd();
 }
-export function stripBlocks(text: string): string {
+export function stripBlocks(text: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string {
   // Complete blocks only: an incomplete streaming block must not be treated as executable.
-  return replaceBlocks(text, () => '').trimEnd();
+  return replaceBlocks(text, () => '', blockTags).trimEnd();
 }
 
 /**
  * Prompt form of a message: model operation blocks are dropped; a player block becomes one line telling the model
  * what the player did in the status bar (the `narrate` of each action), or nothing when the actions were silent.
  */
-export function promptText(text: string): string {
+export function promptText(text: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string {
   return replaceBlocks(text, (mutual, body) => {
     if (!mutual) return '';
     let notes: string[] = [];
@@ -83,13 +136,13 @@ export function promptText(text: string): string {
       notes = (Array.isArray(actions) ? actions : []).map(a => a?.authorInputs?.narrate).filter((n): n is string => typeof n === 'string' && !!n.trim()).map(n => n.trim());
     } catch { notes = []; }
     return notes.length ? `\n\n（玩家在状态栏中：${notes.join('；')}）` : '';
-  }).trimEnd();
+  }, blockTags).trimEnd();
 }
 
 /** Whether `text`'s operation blocks still match what `commit` archived (prose-only edits return true). */
-export function operationsMatchCommit(text: string, commit: Pick<Commit, 'actions'>): boolean {
+export function operationsMatchCommit(text: string, commit: Pick<Commit, 'actions'>, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): boolean {
   let raw: { model?: string; mutual?: string };
-  try { raw = extractRawBlocks(text); } catch { return false; }
+  try { raw = extractRawBlocks(text, blockTags); } catch { return false; }
   const modelAction = commit.actions.find(a => a.source === 'model');
   const hasOps = (ops: unknown) => Array.isArray(ops) ? ops.length > 0 : Boolean(ops && typeof ops === 'object' && Object.keys(ops).length > 0);
   if (raw.model) {

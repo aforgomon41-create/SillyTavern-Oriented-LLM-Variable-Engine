@@ -4,11 +4,18 @@ import type { Archive, LogicalState } from './types.js';
 import { VerifiedHistory } from './verified-history.js';
 
 interface Snapshot { commitId: string; stateHash: string; state: LogicalState; definitionHash: string; proof: string }
-interface SnapshotMetadata { key: string; sessionId: string; bytes: number; usedAt: number }
+interface SnapshotMetadata { key: string; sessionId: string; namespace?: string; bytes: number; usedAt: number }
 export interface CacheLimits { maxSnapshots?: number; maxBytes?: number; maxSnapshotsPerSession?: number }
 export interface CacheStats { snapshots: number; estimatedBytes: number; pendingSessions: number; limits: Required<CacheLimits> }
 const defaults: Required<CacheLimits> = { maxSnapshots: 64, maxBytes: 32 * 1024 * 1024, maxSnapshotsPerSession: 4 };
 const snapshotStores = ['snapshots', 'snapshotMetadata'];
+const NAMESPACE_KEY_PATTERN = /^[a-z][a-z0-9_-]{1,23}$/u;
+function hasNonSolvePrefix(str: string): boolean {
+  const idx = str.indexOf(':');
+  if (idx <= 0) return false;
+  const prefix = str.slice(0, idx);
+  return prefix !== 'solve' && NAMESPACE_KEY_PATTERN.test(prefix);
+}
 function request<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 }
@@ -21,10 +28,36 @@ export class IndexedDbCache {
   private openEpoch = 0;
   readonly limits: Readonly<Required<CacheLimits>>;
   lastRestoreSource: 'snapshot' | 'archive' = 'archive';
-  constructor(private factory: IDBFactory = indexedDB, private name = 'solve-cache-v05', limits: CacheLimits = {}) {
+  constructor(private factory: IDBFactory = indexedDB, private name = 'solve-cache-v05', limits: CacheLimits = {}, readonly namespace = 'solve') {
+    if (!NAMESPACE_KEY_PATTERN.test(namespace)) fail('INVALID_NAMESPACE', `缓存命名空间无效：${namespace}`);
     const values = { ...defaults, ...limits };
     for (const value of Object.values(values)) if (!Number.isSafeInteger(value) || value < 0) fail('CACHE_LIMIT', '缓存容量必须是非负整数');
     this.limits = Object.freeze(values);
+  }
+  private scopedSessionId(sessionId: string): string {
+    return this.namespace === 'solve' ? sessionId : `${this.namespace}:${sessionId}`;
+  }
+  private snapshotKey(sessionId: string, commitId: string): string {
+    return `${this.scopedSessionId(sessionId)}:${commitId}`;
+  }
+  private pendingKey(sessionId: string): string {
+    return this.scopedSessionId(sessionId);
+  }
+  private ownsMetadataRow(row: SnapshotMetadata): boolean {
+    if (this.namespace !== 'solve') {
+      return row.namespace === this.namespace
+        || (row.namespace === undefined && row.key.startsWith(`${this.namespace}:`) && row.sessionId.startsWith(`${this.namespace}:`));
+    }
+    return row.namespace ? row.namespace === 'solve' : !hasNonSolvePrefix(row.sessionId);
+  }
+  private ownsSnapshotKey(key: string): boolean {
+    if (this.namespace !== 'solve') return key.startsWith(`${this.namespace}:`);
+    const first = key.indexOf(':');
+    const second = first > 0 ? key.indexOf(':', first + 1) : -1;
+    return !(second > first && hasNonSolvePrefix(key));
+  }
+  private ownsPendingKey(key: string): boolean {
+    return this.namespace !== 'solve' ? key.startsWith(`${this.namespace}:`) : !hasNonSolvePrefix(key);
   }
   async open(): Promise<void> {
     if (this.db) return;
@@ -69,8 +102,10 @@ export class IndexedDbCache {
     const valid: SnapshotMetadata[] = [];
     for (const row of rows) {
       if (!row || typeof row.key !== 'string' || typeof row.sessionId !== 'string' || typeof row.bytes !== 'number' || !Number.isFinite(row.bytes) || row.bytes < 0) {
-        if (typeof row?.key === 'string') { tx.objectStore('snapshots').delete(row.key); tx.objectStore('snapshotMetadata').delete(row.key); }
-      } else valid.push(row);
+        if (typeof row?.key === 'string' && this.ownsSnapshotKey(row.key)) { tx.objectStore('snapshots').delete(row.key); tx.objectStore('snapshotMetadata').delete(row.key); }
+      } else if (this.ownsMetadataRow(row)) {
+        valid.push(row);
+      }
     }
     valid.sort((a, b) => (Number.isFinite(b.usedAt) ? b.usedAt : 0) - (Number.isFinite(a.usedAt) ? a.usedAt : 0) || a.key.localeCompare(b.key));
     let count = 0, bytes = 0;
@@ -91,7 +126,7 @@ export class IndexedDbCache {
     try { await task(); }
     catch (error) {
       if (!isQuotaError(error)) throw error;
-      // Reclaim only expendable snapshots, including when a draft needs room.
+      // Reclaim only expendable snapshots in this namespace, including when a draft needs room.
       await this.clearSnapshots(); await task();
     }
   }
@@ -102,25 +137,31 @@ export class IndexedDbCache {
     if (!this.limits.maxSnapshots || !this.limits.maxBytes || !this.limits.maxSnapshotsPerSession) return;
     await VerifiedHistory.recover(history, authority, commitId);
     const snapshot: Snapshot = { commitId, stateHash: commit.stateHash, state: candidate, definitionHash: authority.definitionHash, proof: await archiveProof(authority, commitId) };
-    const key = `${authority.sessionId}:${commitId}`, bytes = new TextEncoder().encode(JSON.stringify(snapshot) + key).byteLength;
+    const sessionId = this.scopedSessionId(authority.sessionId);
+    const key = this.snapshotKey(authority.sessionId, commitId), bytes = new TextEncoder().encode(JSON.stringify(snapshot) + key).byteLength;
     if (bytes > this.limits.maxBytes) return;
     await this.reclaimAndRetry(() => this.transaction(snapshotStores, 'readwrite', async tx => {
       const metadata = tx.objectStore('snapshotMetadata'), rows = await request<SnapshotMetadata[]>(metadata.getAll());
-      const row = { key, sessionId: authority.sessionId, bytes, usedAt: Math.max(Date.now(), ...rows.map(item => item.usedAt + 1)) };
+      const owned = rows.filter(item => item && typeof item.key === 'string' && typeof item.sessionId === 'string' && this.ownsMetadataRow(item));
+      const row: SnapshotMetadata = { key, sessionId, namespace: this.namespace, bytes, usedAt: Math.max(Date.now(), ...owned.map(item => Number.isFinite(item.usedAt) ? item.usedAt + 1 : 0)) };
       tx.objectStore('snapshots').put(snapshot, key); metadata.put(row, key);
-      this.enforce(tx, [...rows.filter(item => item.key !== key), row]);
+      this.enforce(tx, [...rows.filter(item => item?.key !== key), row]);
     }));
   }
   async restore(archive: Archive, commitId: string, history = this.history): Promise<LogicalState> {
     const authority = clone(archive);
     try {
-      const key = `${authority.sessionId}:${commitId}`;
+      const key = this.snapshotKey(authority.sessionId, commitId);
       const cached = await this.single<Snapshot | undefined>('snapshots', 'readonly', s => s.get(key)), commit = authority.commits[commitId];
       if (cached && commit && cached.commitId === commitId && cached.proof === await archiveProof(authority, commitId) && cached.definitionHash === authority.definitionHash && cached.stateHash === commit.stateHash && await hash(cached.state) === commit.stateHash) {
         try {
           await this.transaction(snapshotStores, 'readwrite', async tx => {
-            const store = tx.objectStore('snapshotMetadata'), rows = await request<SnapshotMetadata[]>(store.getAll()), row = rows.find(item => item.key === key);
-            if (row) { row.usedAt = Math.max(Date.now(), ...rows.map(item => item.usedAt + 1)); store.put(row, key); this.enforce(tx, rows); }
+            const store = tx.objectStore('snapshotMetadata'), rows = await request<SnapshotMetadata[]>(store.getAll()), row = rows.find(item => item?.key === key && this.ownsMetadataRow(item));
+            if (row) {
+              const owned = rows.filter(item => item && typeof item.key === 'string' && typeof item.sessionId === 'string' && this.ownsMetadataRow(item));
+              row.usedAt = Math.max(Date.now(), ...owned.map(item => Number.isFinite(item.usedAt) ? item.usedAt + 1 : 0));
+              store.put(row, key); this.enforce(tx, rows);
+            }
           });
         } catch { /* Bookkeeping cannot invalidate a verified restore. */ }
         this.lastRestoreSource = 'snapshot'; return clone(cached.state);
@@ -129,23 +170,52 @@ export class IndexedDbCache {
     this.lastRestoreSource = 'archive'; return VerifiedHistory.recover(history, authority, commitId);
   }
   async savePending(sessionId: string, drafts: unknown): Promise<void> {
-    const value = clone(drafts);
-    if (Array.isArray(value) && !value.length) { await this.single('pending', 'readwrite', s => s.delete(sessionId)); return; }
-    await this.reclaimAndRetry(async () => { await this.single('pending', 'readwrite', s => s.put(value, sessionId)); });
+    const value = clone(drafts), key = this.pendingKey(sessionId);
+    if (Array.isArray(value) && !value.length) { await this.single('pending', 'readwrite', s => s.delete(key)); return; }
+    await this.reclaimAndRetry(async () => { await this.single('pending', 'readwrite', s => s.put(value, key)); });
   }
-  async loadPending<T>(sessionId: string): Promise<T | undefined> { return this.single('pending', 'readonly', s => s.get(sessionId)); }
+  async loadPending<T>(sessionId: string): Promise<T | undefined> { return this.single('pending', 'readonly', s => s.get(this.pendingKey(sessionId))); }
   async getStats(): Promise<CacheStats> {
     return this.transaction(['snapshotMetadata', 'pending'], 'readonly', async tx => {
-      const [rows, pendingSessions] = await Promise.all([request<SnapshotMetadata[]>(tx.objectStore('snapshotMetadata').getAll()), request(tx.objectStore('pending').count())]);
-      return { snapshots: rows.length, estimatedBytes: rows.reduce((sum, row) => sum + (Number.isFinite(row?.bytes) ? row.bytes : 0), 0), pendingSessions, limits: { ...this.limits } };
+      const [rows, pendingKeys] = await Promise.all([request<SnapshotMetadata[]>(tx.objectStore('snapshotMetadata').getAll()), request<IDBValidKey[]>(tx.objectStore('pending').getAllKeys())]);
+      const owned = rows.filter(row => row && typeof row.key === 'string' && typeof row.sessionId === 'string' && this.ownsMetadataRow(row));
+      const pendingSessions = pendingKeys.filter(key => this.ownsPendingKey(String(key))).length;
+      return { snapshots: owned.length, estimatedBytes: owned.reduce((sum, row) => sum + (Number.isFinite(row?.bytes) ? row.bytes : 0), 0), pendingSessions, limits: { ...this.limits } };
     });
   }
-  async clearSnapshots(): Promise<void> {
-    await this.transaction(snapshotStores, 'readwrite', async tx => { await Promise.all(snapshotStores.map(store => request(tx.objectStore(store).clear()))); });
+  private async deleteScopedSnapshots(tx: IDBTransaction): Promise<void> {
+    const metaStore = tx.objectStore('snapshotMetadata'), snapStore = tx.objectStore('snapshots');
+    const [rows, snapKeys] = await Promise.all([
+      request<SnapshotMetadata[]>(metaStore.getAll()),
+      request<IDBValidKey[]>(snapStore.getAllKeys()),
+    ]);
+    const deleteMetaKeys = new Set<string>();
+    const otherOwnedKeys = new Set<string>();
+    for (const row of rows) {
+      if (row && typeof row.key === 'string' && typeof row.sessionId === 'string') {
+        if (this.ownsMetadataRow(row)) deleteMetaKeys.add(row.key);
+        else otherOwnedKeys.add(row.key);
+      } else if (row && typeof row.key === 'string' && typeof row.sessionId !== 'string' && this.ownsSnapshotKey(row.key)) {
+        deleteMetaKeys.add(row.key);
+      }
+    }
+    for (const key of deleteMetaKeys) { metaStore.delete(key); snapStore.delete(key); }
+    for (const rawKey of snapKeys) {
+      const key = String(rawKey);
+      if (!otherOwnedKeys.has(key) && this.ownsSnapshotKey(key)) snapStore.delete(rawKey);
+    }
   }
-  /** Explicitly clears snapshots AND drafts. Capacity cleanup must use clearSnapshots. */
+  async clearSnapshots(): Promise<void> {
+    await this.transaction(snapshotStores, 'readwrite', async tx => { await this.deleteScopedSnapshots(tx); });
+  }
+  /** Explicitly clears snapshots AND drafts within this namespace only. */
   async clear(): Promise<void> {
-    await this.transaction([...snapshotStores, 'pending'], 'readwrite', async tx => { await Promise.all([...snapshotStores, 'pending'].map(store => request(tx.objectStore(store).clear()))); });
+    await this.transaction([...snapshotStores, 'pending'], 'readwrite', async tx => {
+      await this.deleteScopedSnapshots(tx);
+      const pendingStore = tx.objectStore('pending');
+      const keys = await request<IDBValidKey[]>(pendingStore.getAllKeys());
+      for (const rawKey of keys) if (this.ownsPendingKey(String(rawKey))) pendingStore.delete(rawKey);
+    });
   }
   close(): void { this.openEpoch++; this.db?.close(); this.db = undefined; this.history.clear(); }
 }

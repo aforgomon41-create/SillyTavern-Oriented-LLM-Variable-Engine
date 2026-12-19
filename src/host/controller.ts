@@ -6,7 +6,7 @@ import { PerformanceTrace, measure } from '../performance.js';
 import { VerifiedHistory } from '../verified-history.js';
 import { IndexedDbCache } from '../cache.js';
 import { assertJson, canonical, clone, fail, hash, id } from '../json.js';
-import { extractRawBlocks, hideBlocks, operationsMatchCommit, parseOperations, promptText, stripBlocks } from '../parser.js';
+import { DEFAULT_BLOCK_TAGS, extractRawBlocks, hideBlocks, operationsMatchCommit, parseOperations, promptText, stripBlocks, type NamespaceBlockTags } from '../parser.js';
 import { guide, registerMacros, sop, toJson, toToon } from '../projection.js';
 import { archiveFromChat, browserWriteLock, preserveOrphanAncestors, SillyTavern119Adapter } from './sillytavern.js';
 import { DiagnosticJournal, describeError, inspectCapabilities } from '../diagnostics.js';
@@ -25,8 +25,7 @@ import { adoptArchive, checkAdopted, compatibleAdoption, mergeDataWithDefaults, 
 import type { HostContext } from './sillytavern.js';
 import type { Action, Batch, Commit, Definition, Json, SettingsPatch } from '../types.js';
 import { computeAll, listLimit, nextRound } from '../features.js';
-import { UPDATE_PREFS } from './inject.js';
-import { operatorRequest as prefsRequest, readOperatorPrefs, type OperatorPrefs } from './operator.js';
+import { operatorRequest as prefsRequest, readOperatorPrefs, UPDATE_PREFS, type OperatorPrefs } from './operator.js';
 
 /** Added to the operator prompt while the chat has no data yet (out-of-band). */
 export const INIT_NOTE = '（执行变量初始化：现在还没有任何变量。按数据结构，根据设定和目前的剧情，一次建好开局需要的实体并填好字段。）';
@@ -41,34 +40,65 @@ export interface AttachOptions {
   adopt?: boolean;
   cache?: IndexedDbCache | false;
   onError?: (error: unknown) => void;
+  namespace?: string;
+  storageKey?: string;
+  macroPrefix?: string | false;
+  blockTags?: NamespaceBlockTags | false;
+  waitBeforeRequest?: boolean;
+  toastWarnings?: boolean;
+  coordinateSwipeDeletion?: boolean;
 }
-/** The operations in an operator model's answer: its <solve_operate> block, or the bare JSON (code fences allowed). */
-export function parseOperatorOutput(output: string): Batch {
-  const raw = extractRawBlocks(output).model ?? output;
+/** The operations in an operator model's answer: its operation block, or the bare JSON (code fences allowed). */
+export function parseOperatorOutput(output: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): Batch {
+  const raw = extractRawBlocks(output, blockTags).model ?? output;
   return parseOperations(raw.trim().replace(/^```[a-z]*\s*/iu, '').replace(/\s*```\s*$/u, ''));
 }
 const HIDE_KEY = Symbol.for('solve.hide-operation-blocks');
+type HideEntry = (() => boolean) | { alive: () => boolean; blockTags: NamespaceBlockTags };
 /**
  * One display hook per page (the tavern's formatter has no way to remove a hook): it hides operation blocks while any
  * SOLVE part that asked for it is alive. The set of askers lives on the formatter, so a reloaded SOLVE reuses the hook.
  */
-export function hideOperationBlocks(formatter: { addHook(fn: (text: string) => string, options?: { stage?: string; order?: number }): void }, alive: () => boolean): () => void {
-  const holder = formatter as unknown as Record<symbol, Set<() => boolean> | undefined>;
+export function hideOperationBlocks(
+  formatter: { addHook(fn: (text: string) => string, options?: { stage?: string; order?: number }): void },
+  alive: () => boolean,
+  blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS,
+): () => void {
+  const holder = formatter as unknown as Record<symbol, Set<HideEntry> | undefined>;
   let askers = holder[HIDE_KEY];
   if (!askers) {
     askers = holder[HIDE_KEY] = new Set();
     const set = askers;
     formatter.addHook((text: string) => {
-      let on = false;
-      for (const ask of set) { try { if (ask()) { on = true; break; } } catch { /* a stale asker counts as gone */ } }
-      return on && typeof text === 'string' ? hideBlocks(text) : text;
+      if (typeof text !== 'string') return text;
+      const activeTags: NamespaceBlockTags[] = [];
+      const seen = new Set<string>();
+      for (const entry of set) {
+        try {
+          const on = typeof entry === 'function' ? entry() : entry.alive();
+          if (!on) continue;
+          const tags = typeof entry === 'function' ? DEFAULT_BLOCK_TAGS : entry.blockTags;
+          const key = `${tags.model}|${tags.mutual ?? ''}`;
+          if (!seen.has(key)) { seen.add(key); activeTags.push(tags); }
+        } catch { /* a stale asker counts as gone */ }
+      }
+      let out = text;
+      for (const tags of activeTags) out = hideBlocks(out, tags);
+      return out;
     }, { stage: 'beforeRegex', order: 5 });
   }
-  askers.add(alive);
-  return () => { askers!.delete(alive); };
+  const entry: HideEntry = { alive, blockTags };
+  askers.add(entry);
+  return () => { askers!.delete(entry); };
 }
 export class SillyTavernController {
   readonly adapter: SillyTavern119Adapter;
+  readonly namespace: string;
+  readonly storageKey: string;
+  readonly macroPrefix: string | false;
+  readonly blockTags: NamespaceBlockTags | false;
+  readonly waitBeforeRequest: boolean;
+  readonly toastWarnings: boolean;
   runtime!: SolveRuntime;
   private disposers: (() => void)[] = [];
   private readyState = false;
@@ -98,11 +128,18 @@ export class SillyTavernController {
   clearPerformance(): void { this.performance.clear(); }
   constructor(public readonly core: SolveCore, private context: () => HostContext, public readonly options: AttachOptions = {}, fetcher: typeof fetch = fetch) {
     this.chatId = context().chatId;
-    this.adapter = new SillyTavern119Adapter(context, fetcher, browserWriteLock, this.performance, this.history);
+    this.namespace = options.namespace ?? 'solve';
+    this.storageKey = options.storageKey ?? this.namespace;
+    this.macroPrefix = options.macroPrefix === undefined ? (this.namespace === 'solve' ? 'solve' : false) : options.macroPrefix;
+    this.blockTags = options.blockTags === undefined ? (this.namespace === 'solve' ? DEFAULT_BLOCK_TAGS : false) : options.blockTags;
+    this.waitBeforeRequest = options.waitBeforeRequest ?? (this.namespace === 'solve');
+    this.toastWarnings = options.toastWarnings ?? (this.namespace === 'solve');
+    this.adapter = new SillyTavern119Adapter(context, fetcher, browserWriteLock, this.performance, this.history, { storageKey: this.storageKey, blockTags: this.blockTags });
     this.adapter.onNotice = (code, message) => this.record(code, message, 'warning');
     if (options.cache) this.cache = options.cache;
-    else if (options.cache !== false && typeof indexedDB !== 'undefined') { this.cache = new IndexedDbCache(); this.ownsCache = true; }
+    else if (options.cache !== false && typeof indexedDB !== 'undefined') { this.cache = new IndexedDbCache(indexedDB, 'solve-cache-v05', {}, this.namespace); this.ownsCache = true; }
   }
+  get isDisposed(): boolean { return this.disposed; }
   get busy(): boolean { return this.finalizingGeneration || this.queued > 0 || Boolean(this.operator) || Boolean(this.runtime?.busy); }
   get boundChatId(): string { return this.chatId; }
   get ready(): boolean {
@@ -111,7 +148,7 @@ export class SillyTavernController {
     // may probe the previous scoped controller during that interval.
     try { return this.context().chatId === this.chatId; } catch { return false; }
   }
-  assertReady(): void { if (!this.ready) fail('STATE_NOT_READY', `当前聊天尚未绑定并恢复SOLVE状态${this.reason ? `：${this.reason}` : ''}`); }
+  assertReady(): void { if (!this.ready) fail('STATE_NOT_READY', `当前聊天尚未绑定并恢复 ${this.namespace} 状态${this.reason ? `：${this.reason}` : ''}`); }
   private assertBound(): void { if (this.disposed || this.context().chatId !== this.chatId) fail('STALE_BINDING', '控制器已释放或聊天已经切换'); }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private notify(): void {
@@ -127,7 +164,7 @@ export class SillyTavernController {
       const ready = status.ready && !status.pendingCount && !this.disposed;
       const reason = status.pendingCount ? '有待保存操作，显示已确认的历史状态' : status.reason;
       const view = activeVariableView(commit, this.runtime.getState(), ready, reason);
-      ctx.chatMetadata.variables = { ...ctx.chatMetadata.variables, solve: view };
+      ctx.chatMetadata.variables = { ...ctx.chatMetadata.variables, [this.storageKey]: view };
     } catch { /* Stale/disposed contexts must not touch the next chat. */ }
   }
   private async syncVariableViews(): Promise<void> {
@@ -157,6 +194,25 @@ export class SillyTavernController {
       throw error;
     }
   }
+  async validateNativeSave(body: any, remote: any): Promise<void> {
+    if (this.disposed) return;
+    try {
+      if (this.context().chatId !== this.chatId) return;
+      await this.adapter.prepareNativeSaveGuard(body, remote);
+    } catch (error) {
+      if (describeError(error).code === 'STALE_BINDING') return;
+      if (!this.disposed) { this.markDirty(describeError(error).message); this.report(error); }
+      throw error;
+    }
+  }
+  async confirmNativeSave(saved: any): Promise<void> {
+    if (this.disposed) return;
+    await this.adapter.confirmNativeSaveGuard(saved);
+  }
+  handleAfterSwipeDeletion(): Promise<void> { return this.runDeleted(); }
+  handleSwipeDeletionError(error: unknown): void {
+    if (!this.disposed) { this.markDirty(describeError(error).message); this.report(error); }
+  }
   private record(code: string, message: string, level: 'info' | 'warning' | 'error' = 'info', durationMs?: number): void { this.journal.add(level, code, message, durationMs); this.notify(); }
   private report(error: unknown): void {
     const e = describeError(error); this.record(e.code, e.message, 'error');
@@ -164,11 +220,12 @@ export class SillyTavernController {
   }
   private restoreState: typeof restore = (archive, commitId) => this.cache ? this.cache.restore(archive, commitId, this.history) : VerifiedHistory.recover(this.history, archive, commitId);
   private createRuntime(archive: import('../types.js').Archive, head: string): SolveRuntime {
+    const key = this.storageKey;
     return new SolveRuntime(this.core, archive, head, this.adapter, this.restoreState, {
       onError: error => { this.record('FACET_HOOK_FAILED', error instanceof Error ? error.message : String(error), 'warning'); },
       submit: (operations, parent, chain, actionId) => {
         this.assertBound(); this.adapter.assertCurrent(parent.binding);
-        const index = this.context().chat.findIndex(message => message.extra?.solve?.messageId === parent.binding.messageId);
+        const index = this.context().chat.findIndex(message => message.extra?.[key]?.messageId === parent.binding.messageId);
         if (index < 0) fail('STALE_BINDING', 'Hook原消息已经不存在');
         return this.submit(operations, { actionId, index, expectedHead: parent.id, authorInputs: { solveFacetChain: chain } });
       },
@@ -211,7 +268,7 @@ export class SillyTavernController {
       try { head = this.findParent(ctx.chat.length, archive); }
       catch (error) {
         if (!['HISTORY_BRANCH_CONFLICT', 'GENESIS_SELECTION'].includes(describeError(error).code)) throw error;
-        head = ctx.chat.map(m => m.extra?.solve?.headId).filter((id: string) => archive!.commits[id]).at(-1)
+        head = ctx.chat.map(m => m.extra?.[this.storageKey]?.headId).filter((id: string) => archive!.commits[id]).at(-1)
           ?? Object.values(archive.commits).find(c => c.parentId === null)?.id;
         if (!head) throw error;
         this.reason = describeError(error).message;
@@ -221,13 +278,15 @@ export class SillyTavernController {
     await this.runtime.ready(); this.assertBound();
     if (this.reason === '正在初始化') this.reason = '';
     let firstChangedFloor: number | undefined;
-    for (let i = 0; i < ctx.chat.length; i++) {
-      const message = ctx.chat[i]!;
-      const commit = archive.commits[message.extra?.solve?.headId];
-      if (commit && commit.textDigest !== await hash(message.mes) && !operationsMatchCommit(message.mes, commit)) {
-        firstChangedFloor = i;
-        this.reason = '消息里的变量操作与归档不一致，正在尝试自动对齐';
-        break;
+    if (this.blockTags !== false) {
+      for (let i = 0; i < ctx.chat.length; i++) {
+        const message = ctx.chat[i]!;
+        const commit = archive.commits[message.extra?.[this.storageKey]?.headId];
+        if (commit && commit.textDigest !== await hash(message.mes) && !operationsMatchCommit(message.mes, commit, this.blockTags)) {
+          firstChangedFloor = i;
+          this.reason = '消息里的变量操作与归档不一致，正在尝试自动对齐';
+          break;
+        }
       }
     }
     this.readyState = !this.reason;
@@ -244,16 +303,16 @@ export class SillyTavernController {
         }
       }
     }
-    if (ctx.macros?.registry) this.disposers.push(registerMacros(ctx.macros.registry, () => {
+    if (ctx.macros?.registry && this.macroPrefix !== false) this.disposers.push(registerMacros(ctx.macros.registry, () => {
       this.assertReady();
       if (this.findParent(this.context().chat.length) !== this.runtime.headId) fail('STATE_NOT_ALIGNED', '模型输入尚未对齐当前选中的历史');
       return { definition: this.core.definition, state: this.runtime.getState(), feedback: this.runtime.getCommit()?.feedback ?? [] };
-    }, () => this.mode() === 'out-of-band'));
+    }, () => this.mode() === 'out-of-band', { prefix: this.macroPrefix, blockTags: this.blockTags === false ? undefined : this.blockTags }));
     if (!waitingGreeting) await this.syncVariableViews();
     this.installEvents();
     // Auto-heal offline edits or branch mismatches if there are no pending drafts blocking replay.
-    if (!this.readyState && !this.runtime.pendingCount && !this.pendingImportError) {
-      const startAt = firstChangedFloor ?? ctx.chat.findIndex(m => !m.is_user && !m.is_system && m.extra?.solve?.headId);
+    if (!this.readyState && !this.runtime.pendingCount && !this.pendingImportError && this.blockTags !== false) {
+      const startAt = firstChangedFloor ?? ctx.chat.findIndex(m => !m.is_user && !m.is_system && m.extra?.[this.storageKey]?.headId);
       if (startAt >= 0) {
         try {
           await this.autoHealFrom(startAt);
@@ -273,9 +332,9 @@ export class SillyTavernController {
    * if rules/fields/greeting changed, falls back to smooth compatible migration preserving valid data.
    */
   private async adopt(archive: import('../types.js').Archive, greeting: number, binding: import('../types.js').Binding): Promise<import('../types.js').Archive> {
-    const chat = this.context().chat;
+    const chat = this.context().chat, key = this.storageKey;
     const floor = new Map<string, number>();
-    chat.forEach((m, i) => { const id = m.extra?.solve?.messageId; if (id && !floor.has(id)) floor.set(id, i); });
+    chat.forEach((m, i) => { const id = m.extra?.[key]?.messageId; if (id && !floor.has(id)) floor.set(id, i); });
     const def = this.core.definition;
     let strictOk = false, strictError: unknown, commits = 0;
     try {
@@ -292,7 +351,7 @@ export class SillyTavernController {
       const commit = head ? next.commits[head] : undefined;
       if (commit && greeting >= 0) {
         const text = chat[greeting]!.mes;
-        if (await hash(text) === commit.textDigest || operationsMatchCommit(text, commit)) {
+        if (this.blockTags === false || await hash(text) === commit.textDigest || operationsMatchCommit(text, commit, this.blockTags)) {
           commit.textDigest = await hash(text);
           await checkAdopted(next, head!);
           await this.adapter.save({ archive: next, commit, binding, text, expectedHead: head! });
@@ -301,15 +360,15 @@ export class SillyTavernController {
           if (!loaded || loaded.definitionHash !== def.fingerprint) fail('SAVE_VERIFY_FAILED', '换用当前结构后回读的聊天不对');
           if (this.cache) await this.useCache(cache => cache.savePending(archive.sessionId, []));
           this.record('ADOPTED', `这个聊天由另一版结构开局，已换用 ${def.id}@${def.version} 继续：${commits} 条变量记录在当前结构下逐条重算，结果与存档一致`, 'info');
-          try { (globalThis as any).toastr?.info(`这个聊天是用旧版结构开的，已换用当前版本继续。${commits} 条变量记录逐条重算过，结果完全一致。`, 'SOLVE', { timeOut: 8000 }); } catch { /* no toasts */ }
+          if (this.toastWarnings) try { (globalThis as any).toastr?.info(`这个聊天是用旧版结构开的，已换用当前版本继续。${commits} 条变量记录逐条重算过，结果完全一致。`, 'SOLVE', { timeOut: 8000 }); } catch { /* no toasts */ }
           return loaded;
         }
       }
     }
     // Smooth upgrade fallback: preserve current state, fill new defaults, anchor on latest assistant floor.
-    const latestIndex = chat.findLastIndex(m => !m.is_user && !m.is_system && m.extra?.solve?.headId && archive.commits[m.extra.solve.headId]);
+    const latestIndex = chat.findLastIndex(m => !m.is_user && !m.is_system && m.extra?.[key]?.headId && archive.commits[m.extra[key].headId]);
     const anchorIndex = latestIndex >= 0 ? latestIndex : greeting;
-    const anchorHead = latestIndex >= 0 ? chat[latestIndex]!.extra!.solve.headId as string
+    const anchorHead = latestIndex >= 0 ? chat[latestIndex]!.extra![key].headId as string
       : (archive.heads[headKey(binding)] ?? Object.values(archive.commits).find(c => c.parentId === null)?.id);
     if (anchorIndex < 0 || !anchorHead || !archive.commits[anchorHead]) throw (strictError ?? new Error('找不到可迁移的历史状态'));
     if (strictError && Object.keys(archive.commits).length > 1) {
@@ -327,9 +386,9 @@ export class SillyTavernController {
     for (let i = 0; i < chat.length; i++) {
       if (i === anchorIndex) continue;
       const msg = chat[i]!;
-      if (msg.extra?.solve) delete msg.extra.solve;
-      for (const info of msg.swipe_info ?? []) if (info?.extra?.solve) delete info.extra.solve;
-      for (const slot of msg.variables ?? []) if (slot && typeof slot === 'object' && 'solve' in slot) delete slot.solve;
+      if (msg.extra?.[key]) delete msg.extra[key];
+      for (const info of msg.swipe_info ?? []) if (info?.extra?.[key]) delete info.extra[key];
+      for (const slot of msg.variables ?? []) if (slot && typeof slot === 'object' && key in slot) delete slot[key];
     }
     await this.adapter.save({ archive: migrated.archive, commit: migrated.commit, binding: anchorBinding, text: anchorText, expectedHead: null });
     this.assertBound();
@@ -337,16 +396,18 @@ export class SillyTavernController {
     if (!loaded || loaded.definitionHash !== def.fingerprint) fail('SAVE_VERIFY_FAILED', '平滑升级后回读的聊天不对');
     if (this.cache) await this.useCache(cache => cache.savePending(archive.sessionId, []));
     this.record('ADOPTED', `已将旧版结构平滑升级为 ${def.id}@${def.version}，原有数据已保留并补全默认值`, 'info');
-    try { (globalThis as any).toastr?.info(`数据结构已平滑升级到 ${def.id}@${def.version}，原有变量已保留并自动补齐新增字段。`, 'SOLVE', { timeOut: 8000 }); } catch { /* no toasts */ }
+    if (this.toastWarnings) try { (globalThis as any).toastr?.info(`数据结构已平滑升级到 ${def.id}@${def.version}，原有变量已保留并自动补齐新增字段。`, 'SOLVE', { timeOut: 8000 }); } catch { /* no toasts */ }
     return loaded;
   }
   /** The latest reply carries a complete operation block that was never processed (e.g. SOLVE was off or failed then). */
   private unprocessedReply(): number | undefined {
+    if (this.blockTags === false) return undefined;
+    const modelRe = new RegExp(`<${this.blockTags.model}>[\\s\\S]*?</${this.blockTags.model}>`, 'u');
     const chat = this.context().chat;
     for (let i = chat.length - 1; i > 0; i--) {
       const m = chat[i]!;
       if (m.is_user || m.is_system) continue;
-      return !m.extra?.solve?.headId && /<solve_operate>[\s\S]*?<\/solve_operate>/u.test(m.mes ?? '') ? i : undefined;
+      return !m.extra?.[this.storageKey]?.headId && modelRe.test(m.mes ?? '') ? i : undefined;
     }
     return undefined;
   }
@@ -365,15 +426,16 @@ export class SillyTavernController {
   }
   private tellUnprocessed(index: number, why: string): void {
     this.record('REPLY_UNPROCESSED', `楼层 ${index} 回复里的变量操作没有处理：${why}`, 'warning');
+    if (!this.toastWarnings) return;
     const fix = this.runtime.pendingCount ? '可以点输入框上方的「重试保存」' : '可以点输入框上方的「重新处理变量」或「重建」';
     try { (globalThis as any).toastr?.warning(`SOLVE 没有处理第 ${index} 楼回复里的变量操作：${why}。${fix}，详情见 魔法棒 › SOLVE 调试 › 日志。`, 'SOLVE', { timeOut: 15000 }); } catch { /* no toasts */ }
   }
   private findParent(beforeIndex: number, archive?: import('../types.js').Archive): string {
     const links = archive ? new Map(Object.values(archive.commits).map(commit => [commit.id, commit.parentId])) : this.runtime.historyLinks();
-    const messages = this.context().chat;
+    const messages = this.context().chat, key = this.storageKey;
     let selected: string | undefined;
     for (let i = 0; i < beforeIndex; i++) {
-      const head = messages[i]?.extra?.solve?.headId;
+      const head = messages[i]?.extra?.[key]?.headId;
       if (!head || !links.has(head)) continue;
       if (selected && selected !== head) {
         let cursor = links.get(head) ?? null;
@@ -408,6 +470,7 @@ export class SillyTavernController {
     });
     this.listen('GENERATION_STARTED', (type, _options, dryRun) => {
       if (dryRun || !this.ready || type === 'quiet' || type === 'impersonate') return;
+      if (this.blockTags === false && this.mode() === 'in-band') return;
       this.releaseGeneration?.(); this.generationEpoch++; this.finalizingGeneration = false;
       const ctx = this.context();
       this.generationRendered = ctx.saveChat && ctx.eventTypes?.CHARACTER_MESSAGE_RENDERED ? new Promise(resolve => { this.releaseGeneration = resolve; }) : undefined;
@@ -416,6 +479,7 @@ export class SillyTavernController {
     this.listen('CHARACTER_MESSAGE_RENDERED', () => { this.releaseGeneration?.(); });
     this.listen('GENERATION_STOPPED', () => { this.generated = false; this.generationEpoch++; this.finalizingGeneration = false; this.releaseGeneration?.(); this.operator?.abort(); this.adapter.invalidate(); this.record('GENERATION_STOPPED', '生成已停止，不执行未完成的回复'); });
     this.listen('GENERATION_ENDED', async () => {
+      if (this.blockTags === false && this.mode() === 'in-band') return;
       if (!this.ready || !this.generated) return;
       this.generated = false; const epoch = this.generationEpoch; this.finalizingGeneration = true;
       try {
@@ -432,7 +496,7 @@ export class SillyTavernController {
           const messageId = this.runtime.exportPending()[0]?.binding.messageId;
           const redo = await this.enqueue(() => this.dropStalePending('新回复到达时还有上次没保存的草稿'));
           if (redo?.kind === 'model' && messageId) {
-            const atIdx = this.context().chat.findIndex(m => m.extra?.solve?.messageId === messageId);
+            const atIdx = this.context().chat.findIndex(m => m.extra?.[this.storageKey]?.messageId === messageId);
             if (atIdx >= 0 && atIdx < this.context().chat.length - 1) await this.redoReply(messageId);
           } else if (redo?.kind === 'user') {
             await this.submitUser(redo.action).catch(error => { this.record('PENDING_REBUILT', `重放未保存的玩家操作失败：${describeError(error).message}`, 'warning'); });
@@ -476,7 +540,7 @@ export class SillyTavernController {
         let aligned = true;
         try { aligned = this.findParent(this.context().chat.length) === this.runtime.headId; } catch { aligned = false; }
         if (!aligned) {
-          const nextFloor = this.context().chat.findIndex((m, i) => i > index && !m.is_user && !m.is_system && m.extra?.solve?.headId);
+          const nextFloor = this.context().chat.findIndex((m, i) => i > index && !m.is_user && !m.is_system && m.extra?.[this.storageKey]?.headId);
           if (nextFloor >= 0) {
             try {
               await this.autoHealFrom(nextFloor);
@@ -495,14 +559,16 @@ export class SillyTavernController {
     });
     // An edited reply: prose-only edits keep history intact; operation-block edits auto-replay inside the queue.
     this.listen('MESSAGE_EDITED', (index: number) => {
+      if (this.blockTags === false) return;
+      const tags = this.blockTags;
       return this.enqueue(async () => {
-        const message = this.context().chat[index], headId = message?.extra?.solve?.headId;
+        const message = this.context().chat[index], headId = message?.extra?.[this.storageKey]?.headId;
         if (!headId) { this.record('MESSAGE_EDITED', '未归档楼层已编辑，变量历史保持原样'); return; }
         const commit = this.runtime.archive.commits[headId];
         if (commit) {
           try {
             if (commit.textDigest === await hash(message!.mes)) { this.record('MESSAGE_EDITED', `楼层 ${index} 正文没有变化，变量历史保持原样`); return; }
-            if (operationsMatchCommit(message!.mes, commit)) { this.record('MESSAGE_EDITED', `楼层 ${index} 仅调整了剧情正文，变量历史保持同步`); return; }
+            if (operationsMatchCommit(message!.mes, commit, tags)) { this.record('MESSAGE_EDITED', `楼层 ${index} 仅调整了剧情正文，变量历史保持同步`); return; }
           } catch { /* compare failed: replay to be safe */ }
         }
         this.markDirty(`楼层 ${index} 变量操作已编辑，正在从这一楼自动重放`);
@@ -515,9 +581,24 @@ export class SillyTavernController {
         }
       }).catch(onError);
     });
-    const deleted = () => this.enqueue(async () => {
+    this.listen('MESSAGE_DELETED', () => this.runDeleted());
+    if (!this.options.coordinateSwipeDeletion) {
+      this.listen('MESSAGE_SWIPE_DELETED', async event => {
+        try {
+          this.assertBound(); reconcileSwipeDeletion(this.context().chat, this.runtime.archive, event, this.storageKey);
+          await this.runDeleted();
+        } catch (error) { this.markDirty(describeError(error).message); onError(error); }
+      }, true);
+    }
+    // Operation blocks never show in the chat (display only; the reply keeps them for replay and editing).
+    const formatter = this.context().messageFormatter;
+    if (formatter && this.blockTags !== false) this.disposers.push(hideOperationBlocks(formatter, () => !this.disposed, this.blockTags));
+  }
+  private runDeleted(): Promise<void> {
+    const key = this.storageKey;
+    return this.enqueue(async () => {
       this.operator?.abort(); this.adapter.invalidate(); this.nativeHistoryChanged = true;
-      const gap = preserveOrphanAncestors(this.runtime.archive, this.context().chat);
+      const gap = preserveOrphanAncestors(this.runtime.archive, this.context().chat, key);
       let userRetry: Action | undefined;
       if ((this.runtime.pendingCount || this.pendingImportError) && this.mode() === 'in-band') {
         // The draft was made before the deletion: rebuild instead of leaving the chat stuck.
@@ -526,7 +607,7 @@ export class SillyTavernController {
           const redo = await this.dropStalePending('删除消息时还有没保存的草稿');
           if (redo?.kind === 'user') userRetry = redo.action;
           else if (redo?.kind === 'model' && messageId) {
-            const atIdx = this.context().chat.findIndex(m => m.extra?.solve?.messageId === messageId);
+            const atIdx = this.context().chat.findIndex(m => m.extra?.[key]?.messageId === messageId);
             if (atIdx >= 0) await this.processMessageInternal(atIdx);
           }
         } catch (error) { this.markDirty(describeError(error).message); throw error; }
@@ -536,7 +617,7 @@ export class SillyTavernController {
       try {
         const archive = this.adapter.loadMemory(); if (!archive) fail('BROKEN_HISTORY', '当前聊天缺少归档');
         if (gap) {
-          const firstSurviving = this.context().chat.findIndex(m => !m.is_user && !m.is_system && m.extra?.solve?.headId);
+          const firstSurviving = this.context().chat.findIndex(m => !m.is_user && !m.is_system && m.extra?.[key]?.headId);
           if (firstSurviving >= 0) {
             await this.autoHealFrom(firstSurviving);
             this.record('AUTO_REPLAY', '删除中间楼层后已自动重演对齐剩余历史');
@@ -547,21 +628,11 @@ export class SillyTavernController {
         const head = this.findParent(this.context().chat.length, archive);
         this.runtime.invalidate(); this.runtime = this.createRuntime(archive, head); await this.runtime.ready(); this.assertBound();
         this.readyState = true; this.reason = '';
-        this.context().chatMetadata.solve.storage = writeMessageVariableViews(this.context().chat, this.runtime.archive);
+        if (this.context().chatMetadata[key]) this.context().chatMetadata[key].storage = writeMessageVariableViews(this.context().chat, this.runtime.archive, key);
         this.record('HISTORY_TRIMMED', '已恢复删除后的剩余历史');
         if (userRetry) await this.submitUserInternal(userRetry).catch(() => undefined);
       } catch (error) { this.markDirty(describeError(error).message); throw error; }
-    }).catch(onError);
-    this.listen('MESSAGE_DELETED', deleted);
-    this.listen('MESSAGE_SWIPE_DELETED', async event => {
-      try {
-        this.assertBound(); reconcileSwipeDeletion(this.context().chat, this.runtime.archive, event);
-        await deleted();
-      } catch (error) { this.markDirty(describeError(error).message); onError(error); }
-    }, true);
-    // Operation blocks never show in the chat (display only; the reply keeps them for replay and editing).
-    const formatter = this.context().messageFormatter;
-    if (formatter) this.disposers.push(hideOperationBlocks(formatter, () => !this.disposed));
+    }).catch(error => this.report(error));
   }
   /**
    * Before a story request goes out (native: the manifest's generate interceptor; script carriers: the fetch guard).
@@ -573,16 +644,23 @@ export class SillyTavernController {
     if (this.context().chatId !== this.chatId) return;
     await this.beforeRequest(false);
     // Player actions reach the model as one line of narration (what they did in the status bar); operations never do.
-    for (const message of chat) message.mes = promptText(message.mes);
+    if (this.blockTags !== false) {
+      const tags = this.blockTags;
+      for (const message of chat) message.mes = promptText(message.mes, tags);
+    }
+  }
+  /** Synchronous diagnostic check used by the kernel fetch guard when waitBeforeRequest is false. */
+  reportRequestProblemSync(): void {
+    const problem = this.requestProblem();
+    if (problem) this.warnUntracked(problem);
   }
   /** fromFetch: the fetch guard also sees the operator model's own request, which must not wait for itself. */
   async beforeRequest(fromFetch = true): Promise<void> {
-    if (this.busy && !(fromFetch && this.operator) && !this.options.allowRequestsDuringOperatorBusy) {
+    if (this.waitBeforeRequest && this.busy && !(fromFetch && this.operator) && !this.options.allowRequestsDuringOperatorBusy) {
       this.record('REQUEST_WAITING', 'SOLVE 正在保存或更新变量，请求稍等后发送');
       if (!await this.whenIdle()) this.record('REQUEST_WAITING', '等待超过 60 秒，请求照常发送', 'warning');
     }
-    const problem = this.requestProblem();
-    if (problem) this.warnUntracked(problem);
+    this.reportRequestProblemSync();
   }
   /** Resolves true once nothing is running, false after maxMs. */
   async whenIdle(maxMs = 60_000): Promise<boolean> {
@@ -604,12 +682,14 @@ export class SillyTavernController {
   private lastWarning?: { text: string; at: number };
   private warnUntracked(problem: string): void {
     this.record('REQUEST_UNTRACKED', `请求照常发送，这一轮不更新变量：${problem}`, 'warning');
+    if (!this.toastWarnings) return;
     const now = Date.now();
     if (this.lastWarning?.text === problem && now - this.lastWarning.at < 60_000) return;
     this.lastWarning = { text: problem, at: now };
     try { (globalThis as any).toastr?.warning(`这一轮照常发送，但 SOLVE 不会更新变量：${problem}。可以在 魔法棒 › SOLVE 调试 › 概览 里处理。`, 'SOLVE', { timeOut: 12000 }); } catch { /* no toasts */ }
   }
   processMessage(index = this.context().chat.length - 1): Promise<Commit | undefined> {
+    if (this.blockTags === false && this.mode() === 'in-band') return Promise.resolve(undefined);
     const candidate = this.context().chat[index];
     if (!candidate || candidate.is_user || candidate.is_system) return Promise.resolve(undefined);
     const binding = this.adapter.binding(index);
@@ -620,16 +700,18 @@ export class SillyTavernController {
     this.assertReady(); if (this.pendingImportError) fail('PENDING_CONFLICT', this.pendingImportError); this.adapter.assertCurrent(binding);
     const message = this.context().chat[index];
     if (!message || message.is_user || message.is_system) return undefined;
+    if (this.blockTags === false && this.mode() === 'in-band') return undefined;
+    const tags = this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags;
     let text = message.mes;
     // Another extension may rewrite the reply right after it arrives (formatting, tables…): process what is there now.
-    if (initialText !== undefined && text !== initialText) { this.record('REPLY_CHANGED', `楼层 ${index} 的回复在处理前被改动，按最新正文处理`); }
-    const raw = extractRawBlocks(text!);
+    if (initialText !== undefined && text !== initialText && this.blockTags !== false) { this.record('REPLY_CHANGED', `楼层 ${index} 的回复在处理前被改动，按最新正文处理`); }
+    const raw = this.blockTags === false ? {} : extractRawBlocks(text!, tags);
     const archive = this.runtime.archive;
-    const existingId = message.extra?.solve?.headId, existing = existingId ? archive.commits[existingId] : undefined;
-    if (existing?.binding.swipeId === binding.swipeId && (existing.textDigest === await hash(text!) || operationsMatchCommit(text!, existing)) && existing.actions.some(a => a.source === 'model')) {
+    const existingId = message.extra?.[this.storageKey]?.headId, existing = existingId ? archive.commits[existingId] : undefined;
+    if (this.blockTags !== false && existing?.binding.swipeId === binding.swipeId && (existing.textDigest === await hash(text!) || operationsMatchCommit(text!, existing, tags)) && existing.actions.some(a => a.source === 'model')) {
       await this.runtime.select(existing.id); await this.syncVariableViews(); return existing;
     }
-    if (raw.mutual && (!existing || existing.binding.swipeId !== binding.swipeId || (existing.textDigest !== await hash(text!) && !operationsMatchCommit(text!, existing)))) {
+    if (raw.mutual && (!existing || existing.binding.swipeId !== binding.swipeId || (existing.textDigest !== await hash(text!) && !operationsMatchCommit(text!, existing, tags)))) {
       this.record('UNTRUSTED_MUTUAL_BLOCK_IGNORED', '模型输出中出现未授权的玩家操作块，已自动忽略并继续执行', 'warning');
     }
     const parent = existing?.binding.swipeId === binding.swipeId && existing.parentId ? existing.parentId : this.findParent(index);
@@ -637,7 +719,7 @@ export class SillyTavernController {
     const pending = this.runtime.exportPending().find(d => headKey(d.binding) === headKey(binding));
     if (pending) {
       const priorAction = pending.commit.actions.at(-1)!;
-      return this.persist(() => this.runtime.submit(priorAction, binding, pending.text, { sourceText: text! }));
+      return this.persist(() => this.runtime.submit(priorAction, binding, pending.text, this.blockTags === false ? {} : { sourceText: text! }));
     }
     let operations: Batch;
     let finalText = text!;
@@ -655,13 +737,13 @@ export class SillyTavernController {
       const prompt = this.operatorPrompt(index);
       const output = await this.requestOperator(prompt, index);
       this.adapter.assertCurrent(binding);
-      operations = parseOperatorOutput(output);
-      finalText = text!.trimEnd() + `\n<solve_operate>\n${JSON.stringify(operations)}\n</solve_operate>`;
+      operations = parseOperatorOutput(output, tags);
+      if (this.blockTags !== false) finalText = text!.trimEnd() + `\n<${tags.model}>\n${JSON.stringify(operations)}\n</${tags.model}>`;
     }
     const actionId = 'model:' + await hash({ messageId: binding.messageId, swipeId: binding.swipeId, parent, sourceText: text!, operations });
     // The round is fixed in the action, so Replay and Restore reproduce it exactly.
     const authorInputs = this.core.definition.round ? { solveRound: nextRound(this.core.definition, this.runtime.getState(), index) } : undefined;
-    return this.persist(() => this.runtime.submit({ actionId, kind: 'operations', source: 'model', operations, ...(authorInputs ? { authorInputs } : {}) }, binding, finalText, { sourceText: text! }));
+    return this.persist(() => this.runtime.submit({ actionId, kind: 'operations', source: 'model', operations, ...(authorInputs ? { authorInputs } : {}) }, binding, finalText, this.blockTags === false ? {} : { sourceText: text! }));
   }
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     this.queued++; this.notify();
@@ -672,6 +754,7 @@ export class SillyTavernController {
   }
   /** ⚙ 设置 › 变量更新 of this browser, once the player saved any (otherwise the card's attach options decide). */
   private updatePrefs(): OperatorPrefs | undefined {
+    if (this.namespace !== 'solve') return undefined;
     const scope = globalThis as any;
     try { if (!scope.localStorage?.getItem(UPDATE_PREFS)) return undefined; } catch { return undefined; }
     return readOperatorPrefs(scope);
@@ -680,7 +763,7 @@ export class SillyTavernController {
   mode(): 'in-band' | 'out-of-band' { return this.updatePrefs()?.mode ?? this.options.mode ?? 'in-band'; }
   /** Why the operator model is not asked automatically for this reply (undefined: ask). */
   private operatorSkip(text: string): string | undefined {
-    const body = stripBlocks(text).trim();
+    const body = this.blockTags === false ? text.trim() : stripBlocks(text, this.blockTags).trim();
     if (!body) return '回复是空的（可能被截断，或只有被正则去掉的思考内容）';
     const p = this.updatePrefs(); if (!p) return undefined;
     if (!p.auto) return '设置里关掉了自动请求，可以点「单独生成变量」';
@@ -694,10 +777,11 @@ export class SillyTavernController {
     return undefined;
   }
   private operatorPrompt(index: number): string {
+    const tags = this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags;
     const state = this.runtime.getState(), def = this.core.definition, prefs = this.updatePrefs();
     const history = Math.max(1, prefs?.history ?? 4);
     const recent = this.context().chat.slice(Math.max(0, index - history + 1), index + 1);
-    const lines = recent.map((m, i, all) => `${i === all.length - 1 ? '【最新回复】' : ''}${m.is_user ? '玩家' : (m.name || '角色')}：${stripBlocks(m.mes ?? '').trim()}`);
+    const lines = recent.map((m, i, all) => `${i === all.length - 1 ? '【最新回复】' : ''}${m.is_user ? '玩家' : (m.name || '角色')}：${(this.blockTags === false ? (m.mes ?? '') : stripBlocks(m.mes ?? '', tags)).trim()}`);
     // Nothing written yet: ask for the opening set-up, alongside the player's message (before the reply when there is none).
     if (this.noData()) {
       const at = recent.map(m => !!m.is_user).lastIndexOf(true);
@@ -708,12 +792,12 @@ export class SillyTavernController {
     const feedback = this.runtime.getCommit()?.feedback ?? [];
     return [
       '# 任务\n你是变量更新器，不写故事。读下面的说明、当前变量和最近的对话，只根据【最新回复】里发生的事，写出这一轮要做的变量操作。'
-        + '\n只输出一个 <solve_operate> 块（里面是操作的 JSON 数组），不要输出别的文字；这一轮没有变化就输出 <solve_operate>[]</solve_operate>。',
-      sop(), schemaText(def, state), guide(def, state),
+        + `\n只输出一个 <${tags.model}> 块（里面是操作的 JSON 数组），不要输出别的文字；这一轮没有变化就输出 <${tags.model}>[]</${tags.model}>。`,
+      sop(tags), schemaText(def, state), guide(def, state),
       `# 当前变量（${format === 'toon' ? 'TOON' : 'JSON'}）\n${encoded}`,
       ...(feedback.length ? [`# 上一轮的反馈\n${JSON.stringify(feedback)}`] : []),
       `# 最近的对话\n${lines.join('\n\n')}`,
-      '# 现在输出\n只输出 <solve_operate> 块。',
+      `# 现在输出\n只输出 <${tags.model}> 块。`,
     ].join('\n\n');
   }
   /** No operation has changed the data in this chat yet (only the structure's defaults). */
@@ -728,7 +812,8 @@ export class SillyTavernController {
   /** The request for the operator model: the player's settings, else the card's attach options. */
   private operatorRequestFn(): (prompt: string, signal: AbortSignal) => Promise<string> {
     const prefs = this.updatePrefs();
-    if (prefs && prefs.source !== 'same') return prefsRequest(globalThis, prefs);
+    const tags = this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags;
+    if (prefs && prefs.source !== 'same') return prefsRequest(globalThis, prefs, tags);
     if (this.options.operatorRequest) return this.options.operatorRequest;
     if (this.options.operatorProfileId) {
       const profileId = this.options.operatorProfileId;
@@ -739,12 +824,13 @@ export class SillyTavernController {
         return typeof result === 'string' ? result : result?.content;
       };
     }
-    if ((globalThis as any).SillyTavern?.getContext) return prefsRequest(globalThis, prefs ?? readOperatorPrefs(globalThis));
+    if ((globalThis as any).SillyTavern?.getContext) return prefsRequest(globalThis, prefs ?? readOperatorPrefs(globalThis), tags);
     fail('OPERATOR_NOT_CONFIGURED', '需要操作模型的独立连接预设或请求函数');
   }
   /** Last operator request (⚙ 设置 › 变量更新 › 最近一次). */
   lastOperator?: { ok: boolean; at: number; ms?: number; chars?: number; error?: string };
   private toastOperator(kind: 'info' | 'error' | 'clear', text = ''): void {
+    if (!this.toastWarnings) return;
     const t = (globalThis as any).toastr, prefs = this.updatePrefs();
     try {
       if (kind === 'clear') { if (this.operatorToast) t?.clear(this.operatorToast); this.operatorToast = undefined; return; }
@@ -775,7 +861,7 @@ export class SillyTavernController {
           const text = await Promise.race([request(prompt, controller.signal), aborted]);
           controller.signal.throwIfAborted();
           if (typeof text !== 'string' || !text.trim()) fail('OPERATOR_RESPONSE', '操作模型没有返回文本');
-          parseOperatorOutput(text); // a reply that cannot be read counts as a failed try
+          parseOperatorOutput(text, this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags); // a reply that cannot be read counts as a failed try
           this.record('OPERATOR_COMPLETED', `操作模型返回 ${text.length} 字符${attempt > 1 ? `（第 ${attempt} 次）` : ''}`, 'info', performance.now() - started);
           this.lastOperator = { ok: true, at: Date.now(), ms: performance.now() - started, chars: text.length };
           return text;
@@ -832,15 +918,22 @@ export class SillyTavernController {
       const before = Object.values(archive.commits).find(c => c.id !== current.id && c.parentId === current.parentId
         && headKey(c.binding) === headKey(current.binding) && canonical(c.actions) === want);
       if (!before) fail('UNDO_UNAVAILABLE', '找不到这次操作之前的记录，无法撤销');
-      const message = this.context().chat.find(m => m.extra?.solve?.messageId === binding.messageId)!;
-      const prefix = message.mes.replace(/<solve_mutual_operate>[\s\S]*?<\/solve_mutual_operate>/gu, '').trimEnd();
-      const users = current.actions.slice(0, -1).filter(a => a.source === 'user');
-      const candidates = users.length ? [prefix + `\n<solve_mutual_operate>\n${JSON.stringify(users)}\n</solve_mutual_operate>`] : [prefix, message.mes.replace(/\n?<solve_mutual_operate>[\s\S]*?<\/solve_mutual_operate>/gu, '')];
+      const message = this.context().chat.find(m => m.extra?.[this.storageKey]?.messageId === binding.messageId)!;
       let text: string | undefined;
-      for (const candidate of candidates) if (await hash(candidate) === before.textDigest) { text = candidate; break; }
-      if (text === undefined) fail('UNDO_UNAVAILABLE', '回复正文已变化，无法撤销');
+      if (this.blockTags === false || !this.blockTags.mutual) {
+        text = message.mes;
+      } else {
+        const mutualTag = this.blockTags.mutual;
+        const mutualRe = new RegExp(`<${mutualTag}>[\\s\\S]*?<\\/${mutualTag}>`, 'gu');
+        const mutualOptRe = new RegExp(`\\n?<${mutualTag}>[\\s\\S]*?<\\/${mutualTag}>`, 'gu');
+        const prefix = message.mes.replace(mutualRe, '').trimEnd();
+        const users = current.actions.slice(0, -1).filter(a => a.source === 'user');
+        const candidates = users.length ? [prefix + `\n<${mutualTag}>\n${JSON.stringify(users)}\n</${mutualTag}>`] : [prefix, message.mes.replace(mutualOptRe, '')];
+        for (const candidate of candidates) if (await hash(candidate) === before.textDigest) { text = candidate; break; }
+        if (text === undefined) fail('UNDO_UNAVAILABLE', '回复正文已变化，无法撤销');
+      }
       archive.heads[headKey(binding)] = before.id;
-      const draft = { archive, commit: before, binding, text, sourceTextDigest: await hash(message.mes), expectedHead: this.runtime.headId, prepared: true as const };
+      const draft = { archive, commit: before, binding, text, ...(this.blockTags === false ? {} : { sourceTextDigest: await hash(message.mes) }), expectedHead: this.runtime.headId, prepared: true as const };
       return this.persist(() => this.runtime.savePrepared(draft, message.mes));
     });
   }
@@ -869,16 +962,24 @@ export class SillyTavernController {
   private async submitUserInternal(input: Action, index = this.lastAssistantIndex(), binding = this.adapter.binding(index), expectedHead?: string): Promise<Commit> {
     this.assertReady(); if (this.pendingImportError) fail('PENDING_CONFLICT', this.pendingImportError); this.adapter.assertCurrent(binding);
     this.findParent(this.context().chat.length);
-    const message = this.context().chat.find(m => m.extra?.solve?.messageId === binding.messageId)!;
+    const message = this.context().chat.find(m => m.extra?.[this.storageKey]?.messageId === binding.messageId)!;
     const head = await this.adapter.selectedHead(binding);
+    if (this.blockTags === false || !this.blockTags.mutual) {
+      const targetHead = head ?? this.findParent(index);
+      if (expectedHead !== undefined && (expectedHead !== targetHead || expectedHead !== this.runtime.headId)) fail('HEAD_CHANGED', '状态已变化或目标楼层不一致，请重新预演；当前执行位置未改变');
+      if (this.runtime.headId !== targetHead) await this.runtime.select(targetHead);
+      return this.persist(() => this.runtime.submit(input, binding, message.mes, { expectedHead, ...(this.blockTags === false ? {} : { sourceText: message.mes }) }));
+    }
     if (!head) fail('NO_SWIPE_STATE', '当前回复尚未完成变量同步');
     if (expectedHead !== undefined && (expectedHead !== head || expectedHead !== this.runtime.headId)) fail('HEAD_CHANGED', '状态已变化或目标楼层不一致，请重新预演；当前执行位置未改变');
     if (this.runtime.headId !== head) await this.runtime.select(head);
     const commit = this.runtime.getCommit(head)!;
     const existing = commit.actions.filter(a => a.source === 'user');
-    const prefix = message.mes.replace(/<solve_mutual_operate>[\s\S]*?<\/solve_mutual_operate>/gu, '').trimEnd();
+    const mutualTag = this.blockTags.mutual;
+    const mutualRe = new RegExp(`<${mutualTag}>[\\s\\S]*?<\\/${mutualTag}>`, 'gu');
+    const prefix = message.mes.replace(mutualRe, '').trimEnd();
     const actions = existing.some(a => a.actionId === input.actionId) ? existing : [...existing, input];
-    const text = prefix + `\n<solve_mutual_operate>\n${JSON.stringify(actions)}\n</solve_mutual_operate>`;
+    const text = prefix + `\n<${mutualTag}>\n${JSON.stringify(actions)}\n</${mutualTag}>`;
     return this.persist(() => this.runtime.submit(input, binding, text, { sourceText: message.mes, expectedHead }));
   }
   /** Explicitly reinterpret an edited selected message; unaffected old branches remain archived. */
@@ -893,9 +994,9 @@ export class SillyTavernController {
       const message = this.context().chat[index]!;
       const originalText = message.mes;
       const archive = this.nativeHistoryChanged ? this.adapter.loadMemory()! : this.runtime.archive;
-      const old = archive?.commits[message.extra?.solve?.headId];
+      const old = archive?.commits[message.extra?.[this.storageKey]?.headId];
       if (!old) fail('NO_SWIPE_STATE', '该回复没有可重放的归档');
-      const raw = extractRawBlocks(originalText), actions: Action[] = [];
+      const raw = extractRawBlocks(originalText, this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags), actions: Action[] = [];
       const prior = old.actions.find(a => a.source === 'model');
       // An operation-free reply still carries its engine round and must be replayed with it.
       if (raw.model || (this.core.definition.round && prior)) {
@@ -946,7 +1047,7 @@ export class SillyTavernController {
     });
   }
   private async autoHealFrom(index: number): Promise<void> {
-    const targets = this.context().chat.flatMap((message, i) => i >= index && !message.is_user && !message.is_system && message.extra?.solve?.headId ? [{ index: i, binding: this.adapter.binding(i) }] : []);
+    const targets = this.context().chat.flatMap((message, i) => i >= index && !message.is_user && !message.is_system && message.extra?.[this.storageKey]?.headId ? [{ index: i, binding: this.adapter.binding(i) }] : []);
     for (const target of targets) await this.replayOne(target.index, target.binding);
     this.checkAlignment();
   }
@@ -983,7 +1084,8 @@ export class SillyTavernController {
   getProjectedState(options: ProjectionOptions = {}) { return project(this.core.definition, this.getState(), options); }
   getContextPreview(options: ProjectionOptions = {}) {
     const state = this.getState(), def = this.core.definition;
-    return { json: toJson(def, state, options), toon: toToon(def, state, options), sop: sop(), schema: schemaText(def, state), guide: guide(def, state), feedback: this.runtime.getCommit()?.feedback ?? [], operatorPrompt: this.operatorPrompt(this.lastAssistantIndex()) };
+    const tags = this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags;
+    return { json: toJson(def, state, options), toon: toToon(def, state, options), sop: sop(tags), schema: schemaText(def, state), guide: guide(def, state), feedback: this.runtime.getCommit()?.feedback ?? [], operatorPrompt: this.operatorPrompt(this.lastAssistantIndex()) };
   }
   getDefinitionInfo() {
     const def = this.core.definition;
@@ -995,9 +1097,10 @@ export class SillyTavernController {
   }
   clearDiagnostics(): void { this.journal.clear(); this.notify(); }
   getMessages() {
+    const key = this.storageKey;
     return this.context().chat.map((message, index) => ({ index, role: message.is_user ? 'user' : message.is_system ? 'system' : 'assistant',
-      swipeIndex: message.swipe_id ?? 0, swipeCount: message.swipes?.length ?? 1, messageId: message.extra?.solve?.messageId as string | undefined,
-      swipeId: message.extra?.solve?.swipeId as string | undefined, headId: message.extra?.solve?.headId as string | undefined, text: message.mes }));
+      swipeIndex: message.swipe_id ?? 0, swipeCount: message.swipes?.length ?? 1, messageId: message.extra?.[key]?.messageId as string | undefined,
+      swipeId: message.extra?.[key]?.swipeId as string | undefined, headId: message.extra?.[key]?.headId as string | undefined, text: message.mes }));
   }
   getHistory() {
     const archive = this.runtime.archive;
@@ -1054,7 +1157,7 @@ export class SillyTavernController {
     if (index < 0) fail('NO_REPLY', '还没有可处理的回复');
     if (!this.ready) fail('STATE_NOT_READY', this.reason || 'SOLVE 状态尚未就绪，可以先试「重建」');
     const message = this.context().chat[index]!;
-    const commit = message.extra?.solve?.headId && this.runtime.archive.commits[message.extra.solve.headId]
+    const commit = message.extra?.[this.storageKey]?.headId && this.runtime.archive.commits[message.extra[this.storageKey].headId]
       ? await this.replayMessage(index) : await this.processMessage(index);
     this.record('REPROCESSED', `已重新处理楼层 ${index} 的变量操作`);
     return commit;
@@ -1102,17 +1205,20 @@ export class SillyTavernController {
       if (typeof output !== 'string' || !output.trim()) fail('OPERATOR_RESPONSE', '模型没有返回内容');
       this.record('OPERATOR_COMPLETED', `返回 ${output.length} 字符`, 'info', performance.now() - started);
     }
-    const operations = parseOperatorOutput(output);
+    const tags = this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags;
+    const operations = parseOperatorOutput(output, tags);
     this.adapter.assertCurrent(binding);
     const ctx = this.context(), message = ctx.chat[index]!;
-    // Keep the player's block; replace (or add) the model's.
-    const mutual = /<solve_mutual_operate>[\s\S]*?<\/solve_mutual_operate>/u.exec(message.mes)?.[0];
-    const body = message.mes.replace(/<solve_(mutual_)?operate>[\s\S]*?<\/solve_\1operate>/gu, '').trimEnd();
-    message.mes = body + `\n<solve_operate>\n${JSON.stringify(operations)}\n</solve_operate>` + (mutual ? '\n' + mutual : '');
-    if (Array.isArray(message.swipes) && typeof message.swipe_id === 'number') message.swipes[message.swipe_id] = message.mes;
-    try { ctx.updateMessageBlock?.(index, message); } catch { /* the text is saved either way */ }
-    await ctx.saveChat?.();
-    if (message.extra?.solve?.headId && this.runtime.archive.commits[message.extra.solve.headId]) await this.replayFrom(index);
+    if (this.blockTags !== false) {
+      // Keep the player's block; replace (or add) the model's.
+      const mutual = tags.mutual ? new RegExp(`<${tags.mutual}>[\\s\\S]*?<\\/${tags.mutual}>`, 'u').exec(message.mes)?.[0] : undefined;
+      const body = stripBlocks(message.mes, tags).trimEnd();
+      message.mes = body + `\n<${tags.model}>\n${JSON.stringify(operations)}\n</${tags.model}>` + (mutual ? '\n' + mutual : '');
+      if (Array.isArray(message.swipes) && typeof message.swipe_id === 'number') message.swipes[message.swipe_id] = message.mes;
+      try { ctx.updateMessageBlock?.(index, message); } catch { /* the text is saved either way */ }
+      await ctx.saveChat?.();
+    }
+    if (message.extra?.[this.storageKey]?.headId && this.runtime.archive.commits[message.extra[this.storageKey].headId]) await this.replayFrom(index);
     else {
       await this.processMessage(index);
       if (index < ctx.chat.length - 1) await this.replayFrom(index + 1);
@@ -1125,7 +1231,7 @@ export class SillyTavernController {
     return this.enqueue(async () => {
       const draft = this.runtime.exportPending()[0]; if (!draft) fail('NO_PENDING_SAVE', '没有待保存操作');
       try {
-        const index = this.context().chat.findIndex(m => m.extra?.solve?.messageId === draft.binding.messageId);
+        const index = this.context().chat.findIndex(m => m.extra?.[this.storageKey]?.messageId === draft.binding.messageId);
         if (index < 0) fail('PENDING_CONFLICT', '待保存操作所属消息已不存在');
         const binding = this.adapter.binding(index);
         if (headKey(binding) !== headKey(draft.binding)) fail('PENDING_CONFLICT', '请切回待保存操作所属的回复版本');
@@ -1133,7 +1239,7 @@ export class SillyTavernController {
           const commit = await this.persist(() => this.runtime.savePrepared({ ...draft, binding }, this.context().chat[index]!.mes), false);
           this.readyState = true; this.reason = ''; this.checkAlignment(); return commit;
         }
-        return await this.persist(() => this.runtime.submit(draft.commit.actions.at(-1)!, binding, draft.text, { sourceText: this.context().chat[index]!.mes }));
+        return await this.persist(() => this.runtime.submit(draft.commit.actions.at(-1)!, binding, draft.text, this.blockTags === false ? {} : { sourceText: this.context().chat[index]!.mes }));
       } catch (error) {
         if (!this.canRedoPending(error, draft)) throw error;
         redo = await this.dropStalePending(`重试保存时这份草稿已经过时（${describeError(error).message}）`);
@@ -1151,6 +1257,7 @@ export class SillyTavernController {
    */
   private canRedoPending(error: unknown, draft?: import('../types.js').SaveDraft): boolean {
     if (this.mode() !== 'in-band') return false;
+    if (this.blockTags === false) return false;
     if (draft?.prepared) return false;
     return ['ARCHIVE_OWNERSHIP', 'PENDING_CONFLICT', 'PENDING_TEXT_CHANGED', 'PENDING_INVALID', 'STATE_NOT_ALIGNED', 'STALE_ACTION', 'HEAD_CHANGED', 'STALE_BINDING', 'SOURCE_TEXT_CHANGED']
       .includes(describeError(error).code);
@@ -1163,7 +1270,7 @@ export class SillyTavernController {
     this.runtime.discardPending(); this.pendingImportError = undefined;
     this.adapter.invalidate();
     const archive = this.adapter.loadMemory(); if (!archive) fail('BROKEN_HISTORY', '当前聊天缺少归档');
-    preserveOrphanAncestors(archive, this.context().chat);
+    preserveOrphanAncestors(archive, this.context().chat, this.storageKey);
     const head = this.findParent(this.context().chat.length, archive);
     this.runtime.invalidate(); this.runtime = this.createRuntime(archive, head); await this.runtime.ready(); this.assertBound();
     this.readyState = true; this.reason = '';
@@ -1180,7 +1287,7 @@ export class SillyTavernController {
   }
   /** Process the reply that carried a dropped draft again, if it is still in the chat. */
   private async redoReply(messageId: string): Promise<Commit | undefined> {
-    const index = this.context().chat.findIndex(m => m.extra?.solve?.messageId === messageId);
+    const index = this.context().chat.findIndex(m => m.extra?.[this.storageKey]?.messageId === messageId);
     if (index < 0) { this.record('PENDING_REBUILT', '草稿所属的回复已经不在聊天里，不需要重新处理'); return undefined; }
     return this.processMessage(index);
   }
@@ -1190,14 +1297,14 @@ export class SillyTavernController {
       const draft = this.runtime.exportPending()[0];
       if (draft) {
         const file = await this.adapter.readFile();
-        const remote = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as import('./sillytavern.js').HostMessage[]) : undefined;
+        const remote = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as import('./sillytavern.js').HostMessage[], this.storageKey) : undefined;
         if (remote?.commits[draft.commit.id]) {
-          const index = this.context().chat.findIndex(m => m.extra?.solve?.messageId === draft.binding.messageId);
+          const index = this.context().chat.findIndex(m => m.extra?.[this.storageKey]?.messageId === draft.binding.messageId);
           const binding = this.adapter.binding(index);
           if (draft.prepared) {
             await this.persist(() => this.runtime.savePrepared({ ...draft, binding }, this.context().chat[index]!.mes), false);
             this.readyState = true; this.reason = ''; this.checkAlignment();
-          } else await this.persist(() => this.runtime.submit(draft.commit.actions.at(-1)!, binding, draft.text, { sourceText: this.context().chat[index]!.mes }));
+          } else await this.persist(() => this.runtime.submit(draft.commit.actions.at(-1)!, binding, draft.text, this.blockTags === false ? {} : { sourceText: this.context().chat[index]!.mes }));
           this.record('ALREADY_ARCHIVED', '该操作实际已保存，仅响应丢失；已恢复正式结果，不作为本地草稿放弃'); return;
         }
       }
@@ -1212,10 +1319,13 @@ export class SillyTavernController {
       if (this.runtime.pendingCount) fail('PENDING_SAVE', '请先重试或放弃待保存操作');
       const archive = this.nativeHistoryChanged ? this.adapter.loadMemory() : await this.adapter.load(); this.assertBound();
       if (!archive || archive.definitionHash !== this.core.definition.fingerprint) fail('DEFINITION_MISMATCH', '无法用当前定义恢复此聊天');
-      for (let i = 0; i < this.context().chat.length; i++) {
-        const message = this.context().chat[i]!;
-        const commit = archive.commits[message.extra?.solve?.headId];
-        if (commit && commit.textDigest !== await hash(message.mes) && !operationsMatchCommit(message.mes, commit)) fail('REPLAY_REQUIRED', '消息里的变量操作已变化，请使用重放，重新读取不能代替重放');
+      if (this.blockTags !== false) {
+        const tags = this.blockTags;
+        for (let i = 0; i < this.context().chat.length; i++) {
+          const message = this.context().chat[i]!;
+          const commit = archive.commits[message.extra?.[this.storageKey]?.headId];
+          if (commit && commit.textDigest !== await hash(message.mes) && !operationsMatchCommit(message.mes, commit, tags)) fail('REPLAY_REQUIRED', '消息里的变量操作已变化，请使用重放，重新读取不能代替重放');
+        }
       }
       const head = this.findParent(this.context().chat.length, archive);
       if (this.nativeHistoryChanged) { await this.adapter.reconcileNativeSave(archive); this.nativeHistoryChanged = false; }

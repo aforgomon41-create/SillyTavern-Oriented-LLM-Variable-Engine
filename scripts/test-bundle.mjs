@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { gzipSync } from 'node:zlib';
 import { rpgDefinition, buySword } from '../dist/rpg-example.js';
 
 const sandbox = { crypto, TextEncoder, structuredClone, setTimeout, clearTimeout, console: { info() {}, error() {}, warn() {}, log() {} } };
@@ -83,4 +85,38 @@ const inlineWorkflow = await examples.compileInlineWorkflowExample(), workflowCo
 assert.equal(workflowState.data.player.hp, 20); assert.match(api.guide(inlineWorkflow.definition, workflowState), /重伤时/u);
 const workflowView = api.project(inlineWorkflow.definition, workflowState, { view: 'narrative' });
 assert.equal(workflowView['@player'].secret, undefined); assert.equal(workflowView.displayMode, 'narrative');
-console.log('构建包验证通过：三载体、父页面执行、内嵌面板语法和跨上下文定义可运行。');
+const kernelBuf = await readFile('dist/kernel.min.js');
+const kernelManifest = JSON.parse(await readFile('dist/kernel-manifest.json', 'utf8'));
+const kernelGzipBytes = gzipSync(kernelBuf).length;
+const kernelSha256 = createHash('sha256').update(kernelBuf).digest('hex');
+assert.equal(kernelManifest.abiVersion, 1);
+assert.equal(kernelManifest.version, version);
+assert.equal(kernelManifest.url, 'kernel.min.js');
+assert.equal(kernelManifest.bytes, kernelBuf.length);
+assert.equal(kernelManifest.gzipBytes, kernelGzipBytes);
+assert.equal(kernelManifest.sha256, kernelSha256);
+assert.ok(kernelGzipBytes <= 120 * 1024, `kernel.min.js gzip 超限：${kernelGzipBytes}`);
+const loaderBuf = await readFile('dist/kernel-loader.min.js');
+const loaderGzipBytes = gzipSync(loaderBuf).length;
+assert.ok(loaderGzipBytes <= 4 * 1024, `kernel-loader.min.js gzip 超限：${loaderGzipBytes}`);
+const kernelModule = await import('../dist/kernel.min.js');
+assert.equal(kernelModule.kernel.abiVersion, 1);
+assert.equal(kernelModule.kernel.version, version);
+assert.equal(typeof kernelModule.kernel.openNamespace, 'function');
+assert.equal(typeof kernelModule.kernel.upgradeToFull, 'function');
+assert.equal(kernelModule.kernel.engine.officialStructure, undefined);
+const kz = kernelModule.kernel.engine.z;
+const kDef = await kernelModule.kernel.engine.compile({
+  id: 'kernel-smoke',
+  version: '1.0.0',
+  schema: kz.object({ name: kz.string().default('hero'), hp: kz.number().min(0).max(100).default(100) }),
+  initialData: {},
+});
+const kCore = new kernelModule.kernel.engine.SolveCore(kDef);
+const kState = await kCore.initialize();
+const kRes = await kCore.execute({ $inc: { hp: -25 } }, kState);
+assert.equal(kRes.state.data.hp, 75);
+assert.equal(kRes.state.data.name, 'hero');
+delete globalThis.__SOLVE_KERNEL__;
+delete globalThis.solve_generation_interceptor;
+console.log('构建包验证通过：Kernel v1、三载体、父页面执行、内嵌面板语法和跨上下文定义可运行。');

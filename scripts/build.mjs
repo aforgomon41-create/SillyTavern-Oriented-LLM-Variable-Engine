@@ -1,5 +1,8 @@
 import { build } from 'esbuild';
+import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { gzipSync } from 'node:zlib';
+import { createKernelZodPlugin, FORBIDDEN_KERNEL_INPUTS } from './kernel-build-plugin.mjs';
 const { version } = JSON.parse(await readFile('package.json', 'utf8'));
 const sourceUrl = 'https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine';
 const bannerText = `/*! SOLVE ${version} | Copyright 2026 aforgomon41-create and SOLVE contributors | SPDX-License-Identifier: AGPL-3.0-only | Source: SOURCE_CODE.zip included in release packages | Project: ${sourceUrl} | See LICENSE and THIRD_PARTY_NOTICES.txt. */`;
@@ -37,6 +40,46 @@ for (const cssFile of ['src/ui/kit-solve/tokens.css', 'src/ui/kit-solve/kit.css'
 }
 
 await mkdir('dist', { recursive: true });
+const kernelZodStats = { locales: 0, external: 0, jsonSchema: 0 };
+const kernelBuild = await browserBuild({ entryPoints: ['src/kernel-entry.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/kernel.min.js', minify: true, sourcemap: true, plugins: [createKernelZodPlugin(process.cwd(), kernelZodStats)] });
+if (!kernelZodStats.locales || !kernelZodStats.external) {
+  throw new Error('kernel-trim-zod 插件未命中预期 zod 内部路径，请检查 zod 依赖版本');
+}
+const kernelInputs = Object.keys(kernelBuild.metafile?.inputs ?? {}).map(p => p.replaceAll('\\', '/'));
+const offendingInputs = kernelInputs.filter(input => FORBIDDEN_KERNEL_INPUTS.some(pattern => input.includes(pattern)));
+if (offendingInputs.length) {
+  throw new Error(`dist/kernel.min.js 混入了禁入依赖或 UI/Layer1A 源码：\n${offendingInputs.join('\n')}`);
+}
+const kernelBuf = await readFile('dist/kernel.min.js');
+const kernelGzipBytes = gzipSync(kernelBuf).length;
+const kernelLimit = 120 * 1024;
+if (kernelGzipBytes > kernelLimit) {
+  const topInputs = Object.entries(kernelBuild.metafile?.inputs ?? {})
+    .sort((a, b) => (b[1].bytes ?? 0) - (a[1].bytes ?? 0))
+    .slice(0, 15)
+    .map(([file, info]) => `  ${info.bytes} B  ${file}`)
+    .join('\n');
+  throw new Error(`dist/kernel.min.js gzip 体积超出预算：${kernelGzipBytes} B > ${kernelLimit} B（未压缩 ${kernelBuf.length} B）\n前 15 大输入：\n${topInputs}`);
+}
+const kernelSha256 = createHash('sha256').update(kernelBuf).digest('hex');
+await writeFile('dist/kernel-manifest.json', JSON.stringify({
+  abiVersion: 1,
+  abiMinor: 0,
+  version,
+  url: 'kernel.min.js',
+  sha256: kernelSha256,
+  bytes: kernelBuf.length,
+  gzipBytes: kernelGzipBytes,
+  generatedAt: new Date().toISOString(),
+}, null, 2) + '\n');
+await browserBuild({ entryPoints: ['src/kernel-loader.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/kernel-loader.min.js', minify: true, sourcemap: true });
+const loaderBuf = await readFile('dist/kernel-loader.min.js');
+const loaderGzipBytes = gzipSync(loaderBuf).length;
+const loaderLimit = 4 * 1024;
+if (loaderGzipBytes > loaderLimit) {
+  throw new Error(`dist/kernel-loader.min.js gzip 体积超出预算：${loaderGzipBytes} B > ${loaderLimit} B（未压缩 ${loaderBuf.length} B）`);
+}
+console.log(`Kernel v1：kernel.min.js ${kernelBuf.length} B（gzip ${kernelGzipBytes} B / 上限 ${kernelLimit} B），kernel-loader.min.js ${loaderBuf.length} B（gzip ${loaderGzipBytes} B）。`);
 await browserBuild({ entryPoints: ['src/index.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/solve.js', sourcemap: true });
 await browserBuild({ entryPoints: ['src/host/index.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/sillytavern.js', sourcemap: true });
 await browserBuild({ entryPoints: ['src/extension.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/index.js', sourcemap: true });

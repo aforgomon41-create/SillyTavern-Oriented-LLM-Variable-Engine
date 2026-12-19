@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const version = pkg.version;
-const required = ['dist/auto.js', 'dist/dynamic.js', 'dist/runtime.js', 'dist/debug-inline.html'];
+const required = ['dist/auto.js', 'dist/dynamic.js', 'dist/runtime.js', 'dist/debug-inline.html', 'dist/kernel.min.js', 'dist/kernel-manifest.json', 'dist/kernel-loader.min.js'];
 for (const file of required) {
   if (!existsSync(file)) throw new Error(`缺少构建产物 ${file}，请先执行 npm run build`);
 }
@@ -39,8 +39,17 @@ await cp('dist', latestDir, {
 });
 await writeFile(`${latestDir}/version.json`, meta);
 
+// Major-version-locked Kernel v1 channel for external consumers such as presets.
+const kernelDir = `${siteDir}/kernel-v1`;
+await mkdir(kernelDir, { recursive: true });
+for (const file of ['kernel.min.js', 'kernel-manifest.json', 'kernel-loader.min.js', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt', 'SOURCE_CODE.md']) {
+  if (existsSync(`dist/${file}`)) await cp(`dist/${file}`, `${kernelDir}/${file}`);
+}
+await writeFile(`${kernelDir}/version.json`, meta);
+
 const jsdelivrFastBase = repoSlug ? `https://testingcf.jsdelivr.net/gh/${repoSlug}@gh-pages/latest/` : '';
 const jsdelivrMainBase = repoSlug ? `https://cdn.jsdelivr.net/gh/${repoSlug}@gh-pages/latest/` : '';
+const jsdelivrKernelFastBase = repoSlug ? `https://testingcf.jsdelivr.net/gh/${repoSlug}@gh-pages/kernel-v1/` : '';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const indexHtml = `<!doctype html>
@@ -78,7 +87,11 @@ const indexHtml = `<!doctype html>
   <pre><code id="pages-dynamic"></code></pre>
   <button type="button" data-copy="pages-dynamic">复制 GitHub Pages 动态导入</button>
 
-  <p class="meta">当前版本元信息：<a href="./latest/version.json"><code>./latest/version.json</code></a></p>
+  <h2>SOLVE Kernel v1（无头微内核，锁主版本）</h2>
+  <pre><code id="cdn-fast-kernel">${esc(jsdelivrKernelFastBase ? `const { loadSolveKernel } = await import('${jsdelivrKernelFastBase}kernel-loader.min.js');\nconst kernel = await loadSolveKernel();` : '')}</code></pre>
+  <button type="button" data-copy="cdn-fast-kernel">复制 Kernel v1 加载示例</button>
+
+  <p class="meta">当前版本元信息：<a href="./latest/version.json"><code>./latest/version.json</code></a> · <a href="./kernel-v1/kernel-manifest.json"><code>./kernel-v1/kernel-manifest.json</code></a></p>
 
   <script>
     const base = new URL('./latest/', location.href).href;
