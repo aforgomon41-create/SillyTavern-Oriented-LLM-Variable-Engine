@@ -1,5 +1,20 @@
 # SOLVE 引擎与调试面板验证记录
 
+## 2026-12-20 `adopt()` 集合默认值平滑升级修复（`fix/adopt-collection-defaults`）
+
+基线：`main` @ `756fee3`，环境：Node.js v22.19.0、Windows PowerShell。
+
+### 修复内容
+
+- **`src/adopt.ts`**：`mergeDataWithDefaults()` 在对象缺失字段且 `defObj` 无键时，通过 `hasDefault()` / `defaultFromSchema()` 安全物化字段 Zod schema 上的 `default` / `prefault` 默认值（不覆写既有值、不对既有值重跑 `transform`、支持递归对象/数组/`tuple`/`catchall`）；`verifyAdoption()` 新增可选 `onMismatch` 回调记录首个失配 `genesisId`/`commitId`（跳过语义版本错误）。
+- **`src/host/controller.ts`**：`adopt()` 的 `schemaChanged` 检查在末楼状态无差异时按需单点复核 `mismatchInfo`（兼容边界 (a)：早期提交缺字段、末楼经 `.passthrough()` 已含值）；`this.core.initialize()` 抛错时回退抛出 `strictError`（确保 `validateState` 拒绝仍记录 `ADOPT_REFUSED`）；平滑升级清理指针时一并清理 `anchorIndex` 上非当前 swipe 的旧命名空间指针/槽位，并在 `adapter.save()` 失败时回滚内存删除（边界 (b)）。
+
+### 自动检查与产物体积
+
+- `npm run check:portable`：**304/304** 测试通过（新增 [adopt-collection-defaults.test.ts](../tests/adopt-collection-defaults.test.ts) 6 项回归测试：场景 A 仅 `z.record` 值 schema 新增默认、场景 B 顶层+`z.record` 新增默认、`z.array` 元素新增默认与引用隔离、`.passthrough()` 保留+边界 (a)+`mergeDataWithDefaults` 零 `transform` 重跑、反向红线拒绝、边界 (b) `anchorIndex` 多 Swipe 平滑迁移）。
+- `dist/kernel.min.js`：**402,989 B** / gzip **122,309 B**（仍守住 ≤ `122,880 B` / 120 KB 上限，余量 `571 B`），SHA-256 `695e99f806e5a4cc5b74eacbc482f407b3609ebdd449e7b8f42fb17a424b788c`。
+- `dist/kernel-loader.min.js`：4,871 B / gzip 2,251 B（≤ 4,096 B）。
+
 ## 2026-12-20 SOLVE Kernel v1 无头微内核与多命名空间拆分（`feat/kernel-v1`）
 
 基线：`0.9.0-preview.1`（`main` @ `7b39ce5`），分支：`feat/kernel-v1`（未合入 `main`），环境：Node.js v22.19.0、Windows PowerShell。
