@@ -14,7 +14,7 @@
 
 面向不需要状态栏、调试面板、BGM、提示词注入与官方结构的外部调用方（例如通用预设）。详见 [Kernel v1 需求与架构规范](kernel-v1-requirements.md)。
 
-- `dist/kernel.min.js`：ESM、`minify: true`、ES2022，经 `scripts/kernel-build-plugin.mjs`（构建期校验插件命中计数，避免 `zod` 升级后静默失效）仅在 `kernel.min.js` 中裁剪 `zod@4.6.7` 的未使用部分——**保留** `z.locales.en` 与核心校验 API，**不含** 非英语 `z.locales.*`、`z.toJSONSchema` / `z.fromJSONSchema`、`z.iso`、`z.compile` 与 `z.core` barrel（所有完整载体仍保留完整 `zod`）；并通过 esbuild metafile 强断言不含 `react` / `react-dom` / `radix-ui` / `lucide-react` / `@xyflow/react` / `@dagrejs/dagre` / `@dnd-kit/` / `json-edit-react` / `src/ui/` / `src/debug/` / `src/official/` 等模块（`0.9.0-preview.1` 实测 401,339 B，gzip **121,749 B / 118.90 KB ≤ 120 KB**）。
+- `dist/kernel.min.js`：ESM、`minify: true`、ES2022，经 `scripts/kernel-build-plugin.mjs`（构建期校验插件命中计数，避免 `zod` 升级后静默失效）仅在 `kernel.min.js` 中裁剪 `zod@4.6.7` 的未使用部分——**保留** `z.locales.en` 与核心校验 API，**不含** 非英语 `z.locales.*`、`z.toJSONSchema` / `z.fromJSONSchema`、`z.iso`、`z.compile` 与 `z.core` barrel（所有完整载体仍保留完整 `zod`）；并通过 esbuild metafile 强断言不含 `react` / `react-dom` / `radix-ui` / `lucide-react` / `@xyflow/react` / `@dagrejs/dagre` / `@dnd-kit/` / `json-edit-react` / `src/ui/` / `src/debug/` / `src/official/` 等模块（`0.9.0-preview.1` 实测 402,989 B，gzip **122,309 B / 119.44 KB ≤ 120 KB**）。
 - `dist/kernel-manifest.json`：记录 `abiVersion`（1）、`abiMinor`（0）、`version`、`url`、`sha256`、`bytes`、`gzipBytes` 与 `generatedAt`。
 - `dist/kernel-loader.min.js`：轻量远程加载器参考实现（4,871 B，gzip **2,251 B ≤ 4 KB**），提供已有内核零下载复用、并发合并（`__SOLVE_KERNEL_LOADING__`）、宿主 realm `<script type="module">` 注入（防助手 `iframe` 卸载冻结）、主备 CDN 与同源 manifest URL 校验、WebCrypto SHA-256 校验与原始字节 IndexedDB 离线缓存。
 

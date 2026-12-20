@@ -21,7 +21,7 @@ import { activeVariableView, writeMessageVariableViews } from './variables.js';
 import { readToken } from './storage-tokens.js';
 import { reconcileSwipeDeletion } from './storage-pointers.js';
 import { verifyDefinitionSnapshot } from '../definition-snapshot.js';
-import { adoptArchive, checkAdopted, compatibleAdoption, mergeDataWithDefaults, verifyAdoption } from '../adopt.js';
+import { adoptArchive, checkAdopted, compatibleAdoption, mergeDataWithDefaults, verifyAdoption, type AdoptionMismatch } from '../adopt.js';
 import type { HostContext } from './sillytavern.js';
 import type { Action, Batch, Commit, Definition, Json, SettingsPatch } from '../types.js';
 import { computeAll, listLimit, nextRound } from '../features.js';
@@ -336,9 +336,14 @@ export class SillyTavernController {
     const floor = new Map<string, number>();
     chat.forEach((m, i) => { const id = m.extra?.[key]?.messageId; if (id && !floor.has(id)) floor.set(id, i); });
     const def = this.core.definition;
-    let strictOk = false, strictError: unknown, commits = 0;
+    let strictOk = false, strictError: unknown, commits = 0, mismatchInfo: AdoptionMismatch | undefined;
     try {
-      commits = (await verifyAdoption(this.core, archive, c => floor.has(c.binding.messageId) ? `第 ${floor.get(c.binding.messageId)} 楼` : '一条已不在聊天里的历史')).commits;
+      commits = (await verifyAdoption(
+        this.core,
+        archive,
+        c => floor.has(c.binding.messageId) ? `第 ${floor.get(c.binding.messageId)} 楼` : '一条已不在聊天里的历史',
+        info => { mismatchInfo = info; },
+      )).commits;
       strictOk = true;
     } catch (error) {
       strictError = error;
@@ -373,24 +378,54 @@ export class SillyTavernController {
     if (anchorIndex < 0 || !anchorHead || !archive.commits[anchorHead]) throw (strictError ?? new Error('找不到可迁移的历史状态'));
     if (strictError && Object.keys(archive.commits).length > 1) {
       const oldState = await restore(archive, anchorHead);
-      const fresh = await this.core.initialize();
-      const merged = mergeDataWithDefaults(def, [], oldState.data, fresh.data);
-      const schemaChanged = canonical(merged as never) !== canonical(oldState.data as never)
-        || canonical(Object.keys(def.modules ?? {}).sort()) !== canonical(Object.keys(oldState.engineState.activeModules ?? {}).sort());
+      let fresh: import('../types.js').LogicalState;
+      try { fresh = await this.core.initialize(); } catch { throw strictError; }
+      const hasSchemaDiff = (state: import('../types.js').LogicalState): boolean =>
+        canonical(mergeDataWithDefaults(def, [], state.data, fresh.data) as never) !== canonical(state.data as never)
+        || canonical(Object.keys(def.modules ?? {}).sort()) !== canonical(Object.keys(state.engineState.activeModules ?? {}).sort());
+      let schemaChanged = hasSchemaDiff(oldState);
+      if (!schemaChanged && mismatchInfo) {
+        const sampleState = mismatchInfo.stage === 'genesis'
+          ? (mismatchInfo.genesisId ? archive.geneses[mismatchInfo.genesisId]?.state : undefined)
+          : (mismatchInfo.commitId && mismatchInfo.commitId !== anchorHead ? await restore(archive, mismatchInfo.commitId) : undefined);
+        if (sampleState) schemaChanged = hasSchemaDiff(sampleState);
+      }
       if (!schemaChanged) throw strictError;
     }
     const anchorBinding = this.adapter.binding(anchorIndex);
     const anchorText = chat[anchorIndex]!.mes;
     const migrated = await compatibleAdoption(this.core, archive, anchorHead, anchorBinding, anchorText);
-    // Clear obsolete floor pointers on earlier floors so pack() stores a clean baseline at anchorIndex.
+    // Clear obsolete floor pointers on earlier floors and inactive swipes of anchorIndex so pack() stores a clean baseline.
+    const currentSwipe = chat[anchorIndex]!.swipe_id ?? 0;
+    const undoDeletes: Array<() => void> = [];
+    const delKey = (obj: Record<string, any> | undefined): void => {
+      if (obj && Object.hasOwn(obj, key)) {
+        const prev = obj[key];
+        delete obj[key];
+        undoDeletes.push(() => { obj[key] = prev; });
+      }
+    };
     for (let i = 0; i < chat.length; i++) {
-      if (i === anchorIndex) continue;
       const msg = chat[i]!;
-      if (msg.extra?.[key]) delete msg.extra[key];
-      for (const info of msg.swipe_info ?? []) if (info?.extra?.[key]) delete info.extra[key];
-      for (const slot of msg.variables ?? []) if (slot && typeof slot === 'object' && key in slot) delete slot[key];
+      if (i === anchorIndex) {
+        if (Array.isArray(msg.swipe_info)) {
+          for (let s = 0; s < msg.swipe_info.length; s++) if (s !== currentSwipe) delKey(msg.swipe_info[s]?.extra);
+        }
+        if (Array.isArray(msg.variables)) {
+          for (let s = 0; s < msg.variables.length; s++) if (s !== currentSwipe && msg.variables[s] && typeof msg.variables[s] === 'object') delKey(msg.variables[s]);
+        }
+        continue;
+      }
+      delKey(msg.extra);
+      for (const info of msg.swipe_info ?? []) delKey(info?.extra);
+      for (const slot of msg.variables ?? []) if (slot && typeof slot === 'object') delKey(slot);
     }
-    await this.adapter.save({ archive: migrated.archive, commit: migrated.commit, binding: anchorBinding, text: anchorText, expectedHead: null });
+    try {
+      await this.adapter.save({ archive: migrated.archive, commit: migrated.commit, binding: anchorBinding, text: anchorText, expectedHead: null });
+    } catch (error) {
+      for (let i = undoDeletes.length - 1; i >= 0; i--) undoDeletes[i]!();
+      throw error;
+    }
     this.assertBound();
     const loaded = await this.adapter.load();
     if (!loaded || loaded.definitionHash !== def.fingerprint) fail('SAVE_VERIFY_FAILED', '平滑升级后回读的聊天不对');
