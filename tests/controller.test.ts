@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { extractRawBlocks } from '../src/parser.js';
 
 import { hostEnvironment, setup } from './host-fixture.js';
+import { fixture } from './fixture.js';
 import { attachSillyTavern } from '../src/host/controller.js';
 import { SolveSessionManager } from '../src/host/sessions.js';
 
@@ -35,7 +36,8 @@ test('宿主先切聊天再渲染再发事件时，就绪探测和格式化钩�
   const c = await attachSillyTavern(env.def, () => { if (stale) throw new Error('绑定期间聊天已切换'); return env.ctx; }, { cache: false }, env.fetcher);
   try {
     stale = true; assert.equal(c.ready, false);
-    const text = '正文<solve_operate>{}</solve_operate>'; assert.equal(env.hooks[0]!(text), text);
+    // Display only: blocks stay hidden whatever the binding is doing (and the hook never throws).
+    const text = '正文<solve_operate>{}</solve_operate>'; assert.equal(env.hooks[0]!(text), '正文');
     await assert.rejects(c.submit({}), /绑定期间聊天已切换/u);
   } finally { stale = false; c.dispose(); }
 });
@@ -74,6 +76,14 @@ test('操作模型使用独立请求，写回指令后执行，可超时释放�
   await assert.rejects(slow.controller.processMessage(1), /超时/u);
   assert.equal(slow.controller.busy, false); slow.controller.dispose();
 });
+test('独立请求：回复里已经有操作块（生成过或手写）时直接用，不再请求操作模型', async () => {
+  let calls = 0;
+  const { controller, addReply } = await setup({ mode: 'out-of-band', operatorRequest: async () => { calls++; return '{"$inc":{"@alice.hp":-50}}'; } });
+  const index = addReply('{"$inc":{"@alice.hp":-15}}'); await controller.processMessage(index);
+  assert.equal(calls, 0); assert.equal(controller.getValue('@alice.hp'), 85);
+  await controller.replayFrom(index); assert.equal(calls, 0); assert.equal(controller.getValue('@alice.hp'), 85);
+  controller.dispose();
+});
 test('操作模型迟到响应在切聊天后不写入', async () => {
   let finish!: (text: string) => void;
   const { controller, ctx, emit } = await setup({ mode: 'out-of-band', operatorRequest: () => new Promise(r => { finish = r; }) });
@@ -100,14 +110,17 @@ test('切换Swipe恢复各自状态，新回复从上游开始而非重复扣血
   assert.equal((controller.runtime.getState().data.characters as any).alice.hp, 85);
   controller.dispose();
 });
-test('忙碌时原生入口阻止生成，过滤只修改发送副本', async () => {
+test('忙碌时原生入口等 SOLVE 忙完再发送，从不中止；过滤只修改发送副本', async () => {
   let release!: (text: string) => void;
   const { controller, ctx } = await setup({ mode: 'out-of-band', operatorRequest: () => new Promise(r => { release = r; }) });
   ctx.chat.push({ mes: '剧情', extra: {} }); const task = controller.processMessage(1);
   while (!release) await new Promise(r => setTimeout(r, 1));
-  let aborted = false; controller.intercept([], 1000, () => { aborted = true; }); assert.equal(aborted, true);
-  release('{"$inc":{"@alice.hp":-10}}'); await task;
-  const copy = structuredClone(ctx.chat); controller.intercept(copy, 1000, () => {});
+  let aborted = false, sent = false;
+  const waiting = controller.intercept([], 1000, () => { aborted = true; }).then(() => { sent = true; });
+  await new Promise(r => setTimeout(r, 250)); assert.equal(sent, false, '操作模型还在跑，请求应等待');
+  release('{"$inc":{"@alice.hp":-10}}'); await task; await waiting;
+  assert.equal(sent, true); assert.equal(aborted, false);
+  const copy = structuredClone(ctx.chat); await controller.intercept(copy, 1000, () => {});
   assert.equal(copy[1]!.mes, '剧情'); assert.ok(ctx.chat[1]!.mes.includes('<solve_operate>'));
   controller.dispose();
 });
@@ -132,8 +145,10 @@ test('中间楼层切Swipe后未重放的下游禁止直接接续和输出宏', 
   const next = addReply('{"$inc":{"@alice.hp":-10}}'); await controller.processMessage(next);
   message.swipe_id = 1; message.mes = message.swipes![1]!; message.extra = structuredClone(aExtra);
   await emit('swipe', index); await controller.processMessage(index);
-  assert.throws(() => macros.get('solve_json').handler({ unnamedArgs: [] }), /同一历史/u);
-  let aborted = false; controller.intercept([], 1000, () => { aborted = true; }); assert.equal(aborted, true);
+  assert.equal(macros.get('solve_json').handler({ unnamedArgs: [] }), '', '历史未对齐时宏输出空内容，不把过时的状态交给模型');
+  assert.match(macros.get('solve_SOP').handler({ unnamedArgs: [] }), /SOLVE 变量操作说明/u, '操作说明不依赖状态');
+  let aborted = false; await controller.intercept([], 1000, () => { aborted = true; }); assert.equal(aborted, false, '历史不一致时照常发送，不中止');
+  assert.ok(controller.journal.read().some(l => l.code === 'REQUEST_UNTRACKED'), '记下这一轮不更新变量');
   await controller.replayFrom(next);
   assert.equal((controller.runtime.getState().data.characters as any).alice.hp, 60);
   controller.dispose();
@@ -146,4 +161,159 @@ test('独立模型结果保存失败，重试复用草稿而不再次调用模�
   setFail(false); await controller.processMessage(1);
   assert.equal(calls, 1); assert.equal((controller.runtime.getState().data.characters as any).alice.hp, 80);
   controller.dispose();
+});
+test('状态栏撤销只退回最新一次玩家操作，正文同步；旁白进入发送副本', async () => {
+  const { controller, ctx, addReply } = await setup();
+  const index = addReply(); await controller.processMessage(index);
+  const original = ctx.chat[index]!.mes, hp = () => (controller.runtime.getState().data.characters as any).alice.hp;
+  const start = hp();
+  await controller.submit({ $inc: { '@alice.hp': 5 } }, { actionId: 'a1', index, authorInputs: { narrate: '艾琳喝下药水' } });
+  await controller.submit({ $inc: { '@alice.hp': 1 } }, { actionId: 'a2', index });
+  assert.equal(hp(), start + 6);
+  const copy = structuredClone(ctx.chat); await controller.intercept(copy, 1000, () => {});
+  assert.match(copy[index]!.mes, /（玩家在状态栏中：艾琳喝下药水）$/u);
+  assert.doesNotMatch(copy[index]!.mes, /solve_/u);
+  await controller.undoUser({ index });
+  assert.equal(hp(), start + 5);
+  assert.deepEqual(JSON.parse(extractRawBlocks(ctx.chat[index]!.mes).mutual!).map((a: any) => a.actionId), ['a1']);
+  await controller.undoUser({ index });
+  assert.equal(hp(), start); assert.equal(ctx.chat[index]!.mes, original);
+  await assert.rejects(controller.undoUser({ index }), /没有可以撤销/u);
+  await controller.submit({ $inc: { '@alice.hp': 2 } }, { actionId: 'a3', index });
+  assert.equal(hp(), start + 2);
+  controller.dispose();
+});
+
+test('打开聊天时，最后一条带操作块却从没处理过的回复会自动补处理', async () => {
+  const env = await hostEnvironment(), manager = new SolveSessionManager(() => env.ctx, env.fetcher);
+  try {
+    await manager.register(env.def, { characters: ['test.png'], attach: { cache: false } });
+    // SOLVE 关着（或当时失败）时来了一条带操作的回复：没有 headId
+    env.ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+    env.addReply('{"$inc":{"@alice.hp":-15}}'); env.saveNative();
+    env.switchChat(env.ctx.chatId); await env.emit('chat'); await manager.settled();
+    const c = manager.controller!; await c.whenIdle();
+    assert.equal(c.getValue('@alice.hp'), 85, '补处理了这条回复的操作');
+    assert.ok(env.ctx.chat.at(-1)!.extra?.solve?.headId, '回复有了 headId');
+    assert.ok(c.journal.read().some(l => l.code === 'CATCH_UP'));
+    // 再打开一次不会重复处理
+    env.saveNative(); env.switchChat(env.ctx.chatId); await env.emit('chat'); await manager.settled(); await manager.controller!.whenIdle();
+    assert.equal(manager.controller!.getValue('@alice.hp'), 85);
+  } finally { manager.dispose(); }
+});
+
+test('旧版定义开的聊天：当前版本把历史逐条重算一致就接管，不一致就拒绝且不改文件', async () => {
+  const env = await hostEnvironment();
+  const first = new SolveSessionManager(() => env.ctx, env.fetcher);
+  try {
+    await first.register(env.def, { characters: ['test.png'], attach: { cache: false } }); await first.settled();
+    env.ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+    await env.emit('start', 'normal', {}, false); env.addReply('{"$inc":{"@alice.hp":-15}}'); await env.emit('end'); await first.controller!.whenIdle();
+    assert.equal(first.controller!.getValue('@alice.hp'), 85);
+  } finally { first.dispose(); }
+  const oldHash = env.ctx.chatMetadata.solve.definitionHash; env.saveNative();
+
+  // 换了规则（生命单次变化不超过 10）：第 2 楼重算结果不同，拒绝接管，聊天文件不动。
+  const stricter = (await fixture({ version: '3', numeric: { 'characters.*.hp': { maxDelta: 10 } } })).def;
+  const refused = new SolveSessionManager(() => env.ctx, env.fetcher);
+  try {
+    await refused.register(stricter, { characters: ['test.png'], attach: { cache: false } });
+    env.switchChat(env.ctx.chatId); await env.emit('chat'); await refused.settled();
+    assert.equal(refused.controller, undefined);
+    assert.match(refused.getStatus().reason, /另一版结构.*第 \d+ 楼|另一版结构.*不同|另一版结构.*出错/u);
+    assert.equal(env.ctx.chatMetadata.solve.definitionHash, oldHash, '拒绝时不改聊天');
+    // 同一聊天再触发事件不重复重算
+    await env.emit('chat'); await refused.settled();
+    assert.ok(refused.journal.read().filter(l => l.code === 'ADOPT_REFUSED').length === 1);
+  } finally { refused.dispose(); }
+
+  // 规则相同、只是版本号变了：逐条重算一致，接管，之后照常可用。
+  const next = (await fixture({ version: '2' })).def;
+  assert.notEqual(next.fingerprint, oldHash);
+  const second = new SolveSessionManager(() => env.ctx, env.fetcher);
+  try {
+    await second.register(next, { characters: ['test.png'], attach: { cache: false } });
+    env.switchChat(env.ctx.chatId); await env.emit('chat'); await second.settled();
+    const c = second.controller!;
+    assert.ok(c, second.getStatus().reason);
+    assert.equal(c.getValue('@alice.hp'), 85);
+    assert.equal(env.ctx.chatMetadata.solve.definitionHash, next.fingerprint, '聊天改记到新版名下');
+    assert.ok(second.journal.read().some(l => l.code === 'ADOPTED'));
+    env.ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+    await env.emit('start', 'normal', {}, false); env.addReply('{"$inc":{"@alice.hp":-5}}'); await env.emit('end'); await c.whenIdle();
+    assert.equal(c.getValue('@alice.hp'), 80);
+    // 重新打开：直接按新指纹绑定，不再重算
+    env.saveNative(); env.switchChat(env.ctx.chatId); await env.emit('chat'); await second.settled();
+    assert.equal(second.journal.read().filter(l => l.code === 'ADOPTED').length, 1, '只接管一次');
+    assert.equal(second.controller!.getValue('@alice.hp'), 80);
+  } finally { second.dispose(); }
+});
+
+test('模块指南、显示名、条件指南只影响提示词，改了不换定义指纹', async () => {
+  const { def } = await fixture();
+  const edited = (await fixture({ modules: { combat: { paths: ['characters.*.combat'], enabled: true, guide: '改过的战斗指南', label: '战斗' } }, guides: [{ id: 'g', text: '新指南' }] })).def;
+  assert.equal(edited.fingerprint, def.fingerprint);
+  assert.notEqual((await fixture({ modules: { combat: { paths: ['characters.*.combat'], enabled: false, guide: '战斗指南' } } })).def.fingerprint, def.fingerprint, '模块默认开关仍属于规则');
+});
+
+test('磁盘历史变了但每条记录这里都有（如自己上次写了一半）：照常保存并记下；有别处的新记录才拒绝', async () => {
+  const env = await setup(); const { controller, ctx, addReply, files } = env;
+  const first = addReply(); await controller.processMessage(first);
+  const snapshot = structuredClone(files.get(ctx.chatId));
+  ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+  const second = addReply('{"$inc":{"@alice.hp":-5}}'); await controller.processMessage(second);
+  // 磁盘退回到较早的版本（只少了记录，没有别处的新记录）
+  files.set(ctx.chatId, snapshot!);
+  ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+  const third = addReply('{"$inc":{"@alice.hp":-5}}'); await controller.processMessage(third);
+  assert.equal(controller.getValue('@alice.hp'), 75);
+  assert.ok(controller.journal.read().some(l => l.code === 'REMOTE_REBASED'));
+  controller.dispose();
+});
+
+test('过时的待保存草稿：重试时按当前聊天重建并从正文重新处理；删除或新回复到达时自动处理，不再卡住', async () => {
+  // 1. 草稿做完后，回复正文被改了：重试不再报错，按新正文处理
+  {
+    const env = await setup(); const { controller, ctx, addReply, setFailBefore } = env;
+    const first = addReply(); await controller.processMessage(first);
+    ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+    const second = addReply('{"$inc":{"@alice.hp":-5}}');
+    setFailBefore(true); await assert.rejects(controller.processMessage(second)); setFailBefore(false);
+    assert.equal(controller.getStatus().pendingCount, 1);
+    ctx.chat[second]!.mes = '受伤。<solve_operate>{"$inc":{"@alice.hp":-7}}</solve_operate>';
+    await controller.retryPending(); await controller.whenIdle();
+    assert.equal(controller.getStatus().pendingCount, 0);
+    assert.equal(controller.getValue('@alice.hp'), 78, '按改过的正文重新处理');
+    assert.ok(controller.journal.read().some(l => l.code === 'PENDING_REBUILT'));
+    controller.dispose();
+  }
+  // 2. 草稿所属的回复被删掉（重新生成）：自动放弃草稿，历史照常可用
+  {
+    const env = await setup(); const { controller, ctx, addReply, setFailBefore, emit } = env;
+    const first = addReply(); await controller.processMessage(first);
+    ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+    const second = addReply('{"$inc":{"@alice.hp":-5}}');
+    setFailBefore(true); await assert.rejects(controller.processMessage(second)); setFailBefore(false);
+    ctx.chat.splice(second, 1); await emit('delete', second); await controller.whenIdle();
+    assert.equal(controller.getStatus().pendingCount, 0);
+    assert.equal(controller.ready, true);
+    assert.equal(controller.getValue('@alice.hp'), 85);
+    // 之后的新回复照常处理
+    await emit('start', 'normal', {}, false); addReply('{"$inc":{"@alice.hp":-10}}'); await emit('end'); await controller.whenIdle();
+    assert.equal(controller.getValue('@alice.hp'), 75);
+    controller.dispose();
+  }
+  // 3. 还有草稿时来了新回复：先重做草稿那一楼，再处理新回复
+  {
+    const env = await setup(); const { controller, ctx, addReply, setFailBefore, emit } = env;
+    const first = addReply(); await controller.processMessage(first);
+    ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+    const second = addReply('{"$inc":{"@alice.hp":-5}}');
+    setFailBefore(true); await assert.rejects(controller.processMessage(second)); setFailBefore(false);
+    ctx.chat.push({ mes: '用户', is_user: true, extra: {} } as any);
+    await emit('start', 'normal', {}, false); addReply('{"$inc":{"@alice.hp":-10}}'); await emit('end'); await controller.whenIdle();
+    assert.equal(controller.getStatus().pendingCount, 0);
+    assert.equal(controller.getValue('@alice.hp'), 70, '两楼都处理了');
+    controller.dispose();
+  }
 });

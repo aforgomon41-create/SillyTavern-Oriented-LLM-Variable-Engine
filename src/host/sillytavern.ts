@@ -8,8 +8,17 @@ import { readFloor, readGeneses, storeGeneses } from './storage.js';
 import { readToken } from './storage-tokens.js';
 import { compactPointers, expandPointers } from './storage-pointers.js';
 import { engineRequest } from './fetch-origin.js';
+import { DEFAULT_BLOCK_TAGS, operationsMatchCommit, type NamespaceBlockTags } from '../parser.js';
 import { assertDefinitionSnapshotUnchanged } from '../definition-snapshot.js';
+import { describeError } from '../diagnostics.js';
 import type { CompactStorage } from './storage.js';
+
+export const kernelWriteLockKey = (fileName: string): string => `solve-kernel:${fileName}`;
+
+export interface AdapterOptions {
+  storageKey?: string;
+  blockTags?: NamespaceBlockTags | false;
+}
 
 export interface SwipeArchive {
   messageId?: string;
@@ -38,6 +47,7 @@ export interface HostContext {
   chatMetadata: Record<string, any>;
   getRequestHeaders(): Record<string, string>;
   saveChat?(): Promise<void>;
+  updateMessageBlock?(index: number, message: unknown): void;
   updateChatMetadata?(metadata: Record<string, any>, reset?: boolean): void;
   macros?: { registry: any };
   messageFormatter?: { addHook(fn: (text: string, ctx: any) => string, options: any): void; removeHook?(fn: unknown): void };
@@ -51,9 +61,9 @@ type ChatFile = [ChatHeader, ...HostMessage[]];
 type HeaderArchive = Omit<Archive, 'commits'>;
 
 /** Keep ancestors of surviving revisions when a native deletion removes their original carrier. */
-export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[]): boolean {
-  const extras = messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s.extra)]).filter(e => e?.solve);
-  const owners = new Set(extras.map(e => headKey(e!.solve)));
+export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[], storageKey = 'solve'): boolean {
+  const extras = messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s.extra)]).filter(e => e?.[storageKey]);
+  const owners = new Set(extras.map(e => headKey(e![storageKey])));
   const grouped = commitsByOwner(archive), nearest = new Map<string, string | null>(), orphanNext = new Map<string, string | null>();
   // Memoize only within this call. Each reachable parent edge is checked once;
   // orphan records themselves are still copied to every required carrier.
@@ -73,7 +83,7 @@ export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[
   };
   let selectedGap = false;
   for (const extra of extras) {
-    const saved = extra!.solve as SwipeArchive;
+    const saved = extra![storageKey] as SwipeArchive;
     if (!saved.messageId || !saved.swipeId) continue;
     const records = saved.commits ??= {};
     const starts = new Set([...Object.keys(records), ...(grouped.get(headKey({ messageId: saved.messageId, swipeId: saved.swipeId })) ?? []).map(commit => commit.id), ...(saved.headId ? [saved.headId] : [])]);
@@ -89,13 +99,13 @@ export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[
   return selectedGap;
 }
 
-export function archiveFromChat(header: Record<string, any>, messages: HostMessage[]): Archive | undefined {
-  if (!header.solve) return undefined;
-  const { storage, ...base } = clone(header.solve) as HeaderArchive & { storage?: CompactStorage };
-  if (base.version !== '0.5' || !base.sessionId || !base.geneses || (!base.heads && storage?.version !== 3)) fail('ARCHIVE_INVALID', '聊天中的SOLVE元数据无效');
+export function archiveFromChat(header: Record<string, any>, messages: HostMessage[], storageKey = 'solve'): Archive | undefined {
+  if (!header[storageKey]) return undefined;
+  const { storage, ...base } = clone(header[storageKey]) as HeaderArchive & { storage?: CompactStorage };
+  if (base.version !== '0.5' || !base.sessionId || !base.geneses || (!base.heads && storage?.version !== 3)) fail('ARCHIVE_INVALID', `聊天中的 ${storageKey} 元数据无效`);
   if (storage && ![2, 3].includes(storage.version)) fail('STORAGE_VERSION', '不支持此楼层存储版本，请更新SOLVE');
   if (storage?.version === 3) {
-    messages = clone(messages); expandPointers(messages);
+    messages = clone(messages); expandPointers(messages, storageKey);
     base.geneses = readGeneses(base.geneses, base.definitionHash); base.heads = {};
   }
   const archive: Archive = { ...base, commits: {}, heads: {} };
@@ -103,7 +113,7 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
   for (const message of messages) {
     const extras = [message.extra, ...(message.swipe_info ?? []).map(info => info.extra)];
     for (const extra of extras) {
-      const saved: SwipeArchive | undefined = extra?.solve;
+      const saved: SwipeArchive | undefined = extra?.[storageKey];
       if (!saved) continue;
       if (saved.messageId && saved.swipeId) owners.add(headKey({ messageId: saved.messageId, swipeId: saved.swipeId }));
       if (storage?.version === 3 && saved.headId && saved.messageId && saved.swipeId)
@@ -117,8 +127,8 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
       const selected = message.swipe_id ?? 0;
       const count = Math.max(message.swipes?.length ?? 1, message.swipe_info?.length ?? 0, selected + 1);
       for (let index = 0; index < count; index++) {
-        const floor = message.variables?.[index]?.solve;
-        const saved: SwipeArchive | undefined = index === selected ? message.extra?.solve : message.swipe_info?.[index]?.extra?.solve;
+        const floor = message.variables?.[index]?.[storageKey];
+        const saved: SwipeArchive | undefined = index === selected ? message.extra?.[storageKey] : message.swipe_info?.[index]?.extra?.[storageKey];
         if (!saved?.headId || saved.nativeIndex !== index) continue;
         if (floor?.version !== storage.version) fail('STORAGE_MISSING', '楼层正式记录缺少或已丢失，无法从读取副本恢复');
         if ((floor.version === 3 ? readToken(floor.commit?.id) : floor.commit?.id) !== saved.headId || !saved.messageId || !saved.swipeId) fail('STORAGE_HEAD_MISMATCH', '楼层正式记录与回复指针不一致');
@@ -133,56 +143,95 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
   for (const [key, value] of Object.entries(base.heads)) if (archive.commits[value] && owners.has(key)) archive.heads[key] = value;
   return archive;
 }
+/** Why writing `next` would lose something in `disk` (a record it lacks or holds differently, another opening or structure); undefined when nothing is lost. */
+function covers(next: Archive | undefined, disk: Archive | undefined, ours: ReadonlySet<string> = new Set(), changedHeads?: ReadonlySet<string>): string | undefined {
+  if (!disk || !Object.keys(disk.commits).length) return undefined;
+  if (!next || next.sessionId !== disk.sessionId || next.definitionHash !== disk.definitionHash
+    || canonical(next.authoring ?? null) !== canonical(disk.authoring ?? null)
+    || Object.entries(disk.geneses).some(([gid, g]) => canonical(next.geneses[gid] ?? null) !== canonical(g))) return '聊天的开局或结构不同';
+  // A record this page itself wrote in an earlier, half-finished attempt is superseded, not someone else's.
+  const foreign = Object.entries(disk.commits).filter(([cid, c]) => canonical(next.commits[cid] ?? null) !== canonical(c)
+    && !(ours.has(cid) && !next.commits[cid])).length;
+  if (foreign) return `有 ${foreign} 条变量记录这里没有`;
+  const headMismatch = Object.entries(disk.heads).filter(([k, headId]) => !changedHeads?.has(k) && Boolean(next.commits[headId]) && next.heads[k] !== headId).length;
+  return headMismatch ? `有 ${headMismatch} 个分支头已在别处切换` : undefined;
+}
 export class SillyTavern119Adapter implements ArchiveAdapter {
   private generation = id('generation');
   private baseline?: string | null;
   private nativeBaseline?: string | null;
+  private deletionSeen = false;
+  readonly storageKey: string;
+  readonly blockTags: NamespaceBlockTags | false;
+  /** Told when a save went ahead although the disk had changed since the last known state (nothing on disk was lost). */
+  onNotice?: (code: string, message: string) => void;
+  /** Told when a native save was allowed through in degraded mode because floor storage was missing/corrupted. */
+  onDegraded?: (code: string, message: string) => void;
+  /** Commits this page has sent to disk (even if the save was not confirmed). */
+  private written = new Set<string>();
+  markDeletion(): void { this.deletionSeen = true; }
+  resetBaseline(value: string | null | undefined = undefined): void {
+    this.baseline = value;
+    this.nativeBaseline = value;
+  }
   constructor(private context: () => HostContext, private fetcher: typeof fetch = fetch,
     private lock: <T>(name: string, fn: () => Promise<T>) => Promise<T> = async (_name, fn) => fn(), readonly performance = new PerformanceTrace(),
-    private history = new VerifiedHistory({}, performance)) {}
+    private history = new VerifiedHistory({}, performance), adapterOptions: AdapterOptions = {}) {
+    this.storageKey = adapterOptions.storageKey ?? 'solve';
+    this.blockTags = adapterOptions.blockTags === undefined ? DEFAULT_BLOCK_TAGS : adapterOptions.blockTags;
+  }
   private ctx(): HostContext {
     const ctx = this.context();
-    if (ctx.chatMetadata.solve?.storage?.version === 3) expandPointers(ctx.chat);
+    if (ctx.chatMetadata[this.storageKey]?.storage?.version === 3) expandPointers(ctx.chat, this.storageKey);
     if (ctx.groupId != null) fail('GROUP_CHAT_UNSUPPORTED', 'SOLVE首版只支持单角色聊天');
     if (!ctx.chatId || ctx.characterId === undefined || !(ctx.characters as Record<string, any>)[String(ctx.characterId)]) fail('NO_CHAT', '请先打开单角色聊天');
     return ctx;
   }
   async verifyVersion(): Promise<string> {
-    const response = await this.fetcher('/version');
-    if (!response.ok) fail('VERSION_UNAVAILABLE', '无法确认酒馆版本');
-    const version = (await response.json()).pkgVersion;
-    if (!/^1\.19\./u.test(String(version))) fail('HOST_VERSION', `需要SillyTavern 1.19，实际为${version}`);
-    return version;
+    try {
+      const response = await this.fetcher('/version');
+      if (!response.ok) return 'unknown';
+      const version = String((await response.json())?.pkgVersion ?? 'unknown');
+      const m = /^(\d+)\.(\d+)/u.exec(version);
+      if (m && (Number(m[1]) < 1 || (Number(m[1]) === 1 && Number(m[2]) < 18))) {
+        this.onNotice?.('HOST_VERSION_WARN', `当前 SillyTavern 版本为 ${version}，建议使用 1.18+（将以兼容模式继续运行）`);
+      }
+      return version;
+    } catch { return 'unknown'; }
   }
   invalidate(): void { this.generation = id('generation'); }
   binding(index = this.ctx().chat.length - 1): Binding {
     const ctx = this.ctx(), message = ctx.chat[index];
     if (!message) fail('MESSAGE_NOT_FOUND', '当前消息不存在');
     if (message.is_user || message.is_system) fail('NOT_ASSISTANT_MESSAGE', 'SOLVE 操作只能绑定角色回复，不能写入用户或系统消息');
+    const key = this.storageKey;
     const extra = message.extra ??= {};
-    let saved = extra.solve as SwipeArchive | undefined;
-    let messageId = saved?.messageId;
-    if (!messageId || ctx.chat.slice(0, index).some(m => m.extra?.solve?.messageId === messageId)) messageId = id('message');
+    let saved = extra[key] as SwipeArchive | undefined;
+    let messageId = saved?.messageId ?? message.swipe_info?.find(s => s?.extra?.[key]?.messageId)?.extra?.[key]?.messageId;
+    if (!messageId || ctx.chat.slice(0, index).some(m => m.extra?.[key]?.messageId === messageId)) messageId = id('message');
     const nativeIndex = message.swipe_id ?? 0;
     const info = message.swipe_info?.[nativeIndex];
-    const infoSaved = info?.extra?.solve as SwipeArchive | undefined;
+    const infoSaved = info?.extra?.[key] as SwipeArchive | undefined;
     let swipeId = infoSaved?.nativeIndex === nativeIndex ? infoSaved.swipeId : saved?.nativeIndex === nativeIndex ? saved.swipeId : undefined;
-    if (!swipeId || message.swipe_info?.some((s, i) => i !== nativeIndex && s.extra?.solve?.swipeId === swipeId)) swipeId = id('swipe');
-    extra.solve = { ...saved, messageId, swipeId, nativeIndex, ...(saved?.headId ? { headId: saved.headId } : {}) };
-    delete extra.solve.ref; delete extra.solve.index;
+    if (!swipeId || message.swipe_info?.some((s, i) => i !== nativeIndex && s.extra?.[key]?.swipeId === swipeId)) swipeId = id('swipe');
+    if (saved && saved.messageId === messageId && saved.swipeId === swipeId && saved.nativeIndex === nativeIndex && (!infoSaved?.headId || saved.headId === infoSaved.headId)) {
+      return { chatId: ctx.chatId, messageId, swipeId, generationToken: this.generation };
+    }
+    extra[key] = { ...saved, messageId, swipeId, nativeIndex, ...(saved?.headId ? { headId: saved.headId } : {}) };
+    delete extra[key].ref; delete extra[key].index;
     // A fresh overswipe must not inherit the previous reply's selected head.
-    if (saved?.messageId !== messageId || saved?.swipeId !== swipeId) delete extra.solve.headId;
+    if (saved?.messageId !== messageId || saved?.swipeId !== swipeId) delete extra[key].headId;
     return { chatId: ctx.chatId, messageId, swipeId, generationToken: this.generation };
   }
   assertCurrent(binding: Binding): void {
-    const ctx = this.ctx();
+    const ctx = this.ctx(), key = this.storageKey;
     if (ctx.chatId !== binding.chatId || (binding.generationToken && binding.generationToken !== this.generation)) fail('STALE_BINDING', '请求已不属于当前聊天或生成任务');
-    const message = ctx.chat.find(m => m.extra?.solve?.messageId === binding.messageId);
-    if (!message || message.extra?.solve?.swipeId !== binding.swipeId || message.extra?.solve?.nativeIndex !== (message.swipe_id ?? 0)) fail('STALE_BINDING', '消息或Swipe已经切换');
+    const message = ctx.chat.find(m => m.extra?.[key]?.messageId === binding.messageId);
+    if (!message || message.extra?.[key]?.swipeId !== binding.swipeId || message.extra?.[key]?.nativeIndex !== (message.swipe_id ?? 0)) fail('STALE_BINDING', '消息或Swipe已经切换');
   }
   loadMemory(): Archive | undefined {
     const ctx = this.ctx();
-    return archiveFromChat(ctx.chatMetadata, ctx.chat);
+    return archiveFromChat(ctx.chatMetadata, ctx.chat, this.storageKey);
   }
   private async post(path: string, body: unknown): Promise<any> {
     const ctx = this.ctx();
@@ -202,46 +251,117 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   }
   async load(): Promise<Archive | undefined> {
     const file = await this.readFile();
-    const archive = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as HostMessage[]) : undefined;
+    const archive = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as HostMessage[], this.storageKey) : undefined;
     this.baseline = archive ? await hash(archive) : null;
     if (this.nativeBaseline === undefined) this.nativeBaseline = this.baseline;
     return archive;
   }
-  /** Native edits/deletions use the same lock and disk baseline as SOLVE commits. */
-  async guardNativeSave(body: any, send: () => Promise<Response>): Promise<Response> {
-    return this.lock(`solve:${body.file_name}`, async () => {
+  /** Validate one namespace against a pre-read disk snapshot during a native save. */
+  async prepareNativeSaveGuard(body: any, remote: ChatFile | undefined): Promise<void> {
+    const address = this.address();
+    if (body.file_name !== address.file_name || body.avatar_url !== address.avatar_url) return;
+    if (!Array.isArray(body.chat) || !body.chat.length) return;
+    const key = this.storageKey;
+    let incoming: Archive | undefined;
+    try {
+      incoming = archiveFromChat(body.chat[0].chat_metadata ?? {}, body.chat.slice(1), key);
+    } catch (error) {
+      const e = describeError(error);
+      if (e.code === 'STORAGE_MISSING' || e.code === 'STORAGE_HEAD_MISMATCH') {
+        const msg = `原生保存中 ${key} 楼层变量缺失或不一致（可能被外部脚本改写），已降级放行保存：${e.message}`;
+        this.onNotice?.('NATIVE_SAVE_STORAGE_DEGRADED', msg);
+        this.onDegraded?.(e.code, msg);
+        return;
+      }
+      throw error;
+    }
+    const incomingHash = incoming && Object.keys(incoming.commits).length ? await hash(incoming) : null;
+    let archive: Archive | undefined;
+    try {
+      archive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key) : undefined;
+    } catch (error) {
+      const e = describeError(error);
+      if (e.code === 'STORAGE_MISSING' || e.code === 'STORAGE_HEAD_MISMATCH' || e.code === 'ARCHIVE_INVALID') {
+        const msg = `磁盘上的 ${key} 存储记录不完整，已降级放行原生保存：${e.message}`;
+        this.onNotice?.('REMOTE_STORAGE_DEGRADED', msg);
+        this.onDegraded?.(e.code, msg);
+        return;
+      }
+      throw error;
+    }
+    const remoteHash = archive && Object.keys(archive.commits).length ? await hash(archive) : null;
+    if (this.nativeBaseline === undefined) this.nativeBaseline = remoteHash;
+    // Only reject unintended sole-greeting replacement (untainted, or a single-message chat replaced without deletion).
+    // Empty saves (length === 1) and multi-message chats trimmed down to #0 by user deletion must pass through.
+    const untainted = body.chat[0]?.chat_metadata?.tainted !== true;
+    const replacingSoleGreeting = body.chat.length === 2
+      && (untainted || (remote?.length === 2 && !this.deletionSeen));
+    if (replacingSoleGreeting && archive && Object.keys(archive.commits).length && !Object.keys(incoming?.commits ?? {}).length)
+      fail('ARCHIVE_OWNERSHIP', `原生重新创建开场消息将丢失全部 ${key} 历史，已阻止保存；请重载聊天，或另开新聊天修改开场`);
+    if (remoteHash !== this.nativeBaseline && incomingHash !== remoteHash) {
+      const conflict = covers(incoming, archive, this.written);
+      if (conflict) {
+        this.onNotice?.('REMOTE_REBASED', `磁盘上的 ${key} 历史与当前页面有差异（${conflict}），已按轻量模式放行原生保存`);
+      } else {
+        this.onNotice?.('REMOTE_REBASED', `磁盘上的 ${key} 历史和上次记下的不同，但其中每条记录酒馆这次保存的内容里都有，照常保存`);
+      }
+    }
+    if (!(body.chat.length === 1 && !incoming)) await assertDefinitionSnapshotUnchanged(archive, incoming);
+  }
+  /** Advance baselines after a native save completes and the disk file has been read back. */
+  async confirmNativeSaveGuard(saved: ChatFile | undefined): Promise<void> {
+    try {
+      const verified = saved ? archiveFromChat(saved[0].chat_metadata ?? {}, saved.slice(1) as HostMessage[], this.storageKey) : undefined;
+      const verifiedHash = verified && Object.keys(verified.commits).length ? await hash(verified) : null;
+      this.baseline = verifiedHash;
+      this.nativeBaseline = verifiedHash;
+      this.deletionSeen = false;
+    } catch (error) {
+      const code = describeError(error).code;
+      if (code === 'STORAGE_MISSING' || code === 'STORAGE_HEAD_MISMATCH') {
+        this.baseline = null;
+        this.nativeBaseline = null;
+        this.deletionSeen = false;
+      }
+      // Leave baseline/nativeBaseline unchanged on transient/unknown verification failures.
+    }
+  }
+  /** Native edits/deletions use the same lock and lightweight alignment as SOLVE commits. */
+  async guardNativeSave(body: any, send: () => Promise<Response>, isBound: () => boolean = () => true): Promise<Response> {
+    return this.lock(kernelWriteLockKey(body.file_name), async () => {
+      if (!isBound()) return send();
       const address = this.address();
-      if (body.file_name !== address.file_name || body.avatar_url !== address.avatar_url) fail('STALE_BINDING', '原生保存的聊天已切换');
-      if (!Array.isArray(body.chat) || !body.chat.length) fail('ARCHIVE_INVALID', '原生保存缺少聊天数据');
-      const incoming = archiveFromChat(body.chat[0].chat_metadata ?? {}, body.chat.slice(1));
-      const incomingHash = incoming ? await hash(incoming) : null;
-      const remote = await this.readFile();
-      const archive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[]) : undefined;
-      const remoteHash = archive ? await hash(archive) : null;
-      if (this.nativeBaseline === undefined || remoteHash !== this.nativeBaseline && incomingHash !== remoteHash)
-        fail('REMOTE_HEAD_CHANGED', '磁盘上的SOLVE历史已被其他标签页更新，原生保存已阻止，请重新加载聊天');
-      if (remoteHash !== null && incomingHash === null) fail('ARCHIVE_INVALID', '原生保存缺少SOLVE历史，拒绝覆盖');
-      if (archive && Object.keys(archive.commits).length && !Object.keys(incoming?.commits ?? {}).length)
-        fail('ARCHIVE_OWNERSHIP', '原生重新创建开场消息将丢失全部SOLVE历史，已阻止保存；请重载聊天，或另开新聊天修改开场');
-      await assertDefinitionSnapshotUnchanged(archive, incoming);
+      if (body.file_name !== address.file_name || body.avatar_url !== address.avatar_url) return send();
+      if (!Array.isArray(body.chat) || !body.chat.length) return send();
+      let remote: ChatFile | undefined;
+      try {
+        remote = await this.readFile();
+      } catch {
+        // Lightweight mode: if pre-save disk check hits transient HTTP error, let the tavern save proceed.
+        return send();
+      }
+      await this.prepareNativeSaveGuard(body, remote);
       const response = await send();
       if (response.ok) {
-        const saved = await this.readFile(), verified = saved ? archiveFromChat(saved[0].chat_metadata ?? {}, saved.slice(1) as HostMessage[]) : undefined;
-        if ((verified ? await hash(verified) : null) !== incomingHash) fail('SAVE_VERIFY_FAILED', '原生保存后回读的SOLVE历史不一致');
-        this.baseline = incomingHash;
-        this.nativeBaseline = incomingHash;
+        try {
+          const saved = await this.readFile();
+          await this.confirmNativeSaveGuard(saved);
+        } catch {
+          // Leave baseline/nativeBaseline unchanged until disk state can be verified cleanly.
+        }
       }
       return response;
     });
   }
   async reconcileNativeSave(expected: Archive): Promise<void> {
+    const key = this.storageKey;
     const file = await this.readFile();
-    const remote = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as HostMessage[]) : undefined;
+    const remote = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as HostMessage[], key) : undefined;
     const expectedHash = await hash(expected);
     if (!remote) fail('REMOTE_HEAD_CHANGED', '酒馆原生修改尚未保存，请等待保存后重新检查');
     const proof = clone(remote);
     const messages = this.ctx().chat;
-    const owners = new Set(messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s.extra)]).filter(e => e?.solve).map(e => headKey(e!.solve)));
+    const owners = new Set(messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s.extra)]).filter(e => e?.[key]).map(e => headKey(e![key])));
     // The deletion event may arrive after the native save. Only restore known, now-carrierless ancestors.
     for (const [commitId, commit] of Object.entries(expected.commits)) if (!proof.commits[commitId] && !owners.has(headKey(commit.binding))) proof.commits[commitId] = clone(commit);
     if (await hash(proof) !== expectedHash) fail('REMOTE_HEAD_CHANGED', '酒馆原生修改尚未保存或远端历史已变化，请等待保存后重新检查');
@@ -249,115 +369,165 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   }
   async selectedHead(binding: Binding): Promise<string | undefined> {
     this.assertCurrent(binding);
-    const ctx = this.ctx(), message = ctx.chat.find(m => m.extra?.solve?.messageId === binding.messageId)!;
-    const saved = message.extra?.solve as SwipeArchive;
+    const key = this.storageKey;
+    const ctx = this.ctx(), message = ctx.chat.find(m => m.extra?.[key]?.messageId === binding.messageId)!;
+    const saved = message.extra?.[key] as SwipeArchive;
     const archive = this.loadMemory();
     const commit = saved?.headId ? archive?.commits[saved.headId] : undefined;
     if (!commit || commit.binding.messageId !== binding.messageId || commit.binding.swipeId !== binding.swipeId) return undefined;
-    if (commit.textDigest !== await hash(message.mes)) fail('REPLAY_REQUIRED', '消息正文已变化，请显式重放历史');
+    if (this.blockTags !== false && commit.textDigest !== await hash(message.mes) && !operationsMatchCommit(message.mes, commit, this.blockTags)) fail('REPLAY_REQUIRED', '消息里的变量操作已变化，请显式重放历史');
     return commit.id;
   }
   private pack(archive: Archive, binding: Binding, text: string, state: LogicalState, activeHead: string): ChatFile {
     if (archive.heads[headKey(binding)] !== activeHead) fail('STATE_NOT_ALIGNED', '页面选中的修订已过期，请在酒馆重新加载聊天后继续，拒绝用旧正文覆盖已保存操作');
+    const key = this.storageKey;
     const ctx = this.ctx(), messages = clone(ctx.chat), metadata = clone(ctx.chatMetadata);
-    expandPointers(messages);
+    const siblingV3Keys = Object.keys(metadata).filter(k => k !== key && metadata[k]?.storage?.version === 3);
+    if (siblingV3Keys.length) {
+      for (const message of messages) {
+        if (message.is_user || message.is_system || !message.extra) continue;
+        for (const otherKey of siblingV3Keys) {
+          const other = message.extra[otherKey];
+          if (other && other.ref === undefined && other.headId === undefined) delete message.extra[otherKey];
+        }
+      }
+    }
+    expandPointers(messages, key);
     const { commits: _commits, heads: _heads, ...header } = archive;
     const grouped = commitsByOwner(archive);
-    metadata.solve = { ...header, geneses: storeGeneses(archive) };
+    metadata[key] = { ...header, geneses: storeGeneses(archive) };
     // 1.19 recreates an untainted one-message chat while editing/exporting a card.
     // A fixed SOLVE Genesis is already persisted history, even before the first user message.
     metadata.tainted = true;
     for (const message of messages) {
       if (message.is_user || message.is_system) continue;
-      if (!message.extra?.solve?.messageId) continue;
-      const messageId = message.extra.solve.messageId;
+      const fallbackMessageId = message.extra?.[key]?.messageId ?? message.swipe_info?.find(info => info?.extra?.[key]?.messageId)?.extra?.[key]?.messageId;
+      if (!fallbackMessageId) continue;
       const currentIndex = message.swipe_id ?? 0;
-      const current = message.extra.solve as SwipeArchive;
-      if (messageId === binding.messageId) {
+      const current = (message.extra?.[key] ?? {}) as SwipeArchive;
+      const activeMessageId = current.messageId ?? fallbackMessageId;
+      if (activeMessageId === binding.messageId && this.blockTags !== false) {
         message.mes = text;
         message.swipes ??= [message.mes];
         message.swipes[currentIndex] = text;
       }
-      const saveSwipe = (extra: Record<string, any>, swipeId: string | undefined, nativeIndex: number): void => {
+      const saveSwipe = (extra: Record<string, any>, msgId: string, swipeId: string | undefined, nativeIndex: number): void => {
         if (!swipeId) return;
-        const records = Object.fromEntries((grouped.get(headKey({ messageId, swipeId })) ?? []).map(commit => [commit.id, commit]));
-        const headId = archive.heads[headKey({ messageId, swipeId })];
-        extra.solve = { messageId, swipeId, nativeIndex, ...(headId ? { headId } : {}), commits: records } satisfies SwipeArchive;
+        const records = Object.fromEntries((grouped.get(headKey({ messageId: msgId, swipeId })) ?? []).map(commit => [commit.id, commit]));
+        const headId = archive.heads[headKey({ messageId: msgId, swipeId })];
+        extra[key] = { messageId: msgId, swipeId, nativeIndex, ...(headId ? { headId } : {}), commits: records } satisfies SwipeArchive;
       };
       message.extra ??= {};
-      saveSwipe(message.extra, current.swipeId, currentIndex);
+      saveSwipe(message.extra, activeMessageId, current.swipeId, currentIndex);
       message.swipe_info ??= [];
       message.swipe_info[currentIndex] ??= {};
-      message.swipe_info[currentIndex]!.extra = clone(message.extra);
+      // Copy only this namespace into swipe_info[currentIndex].extra so sibling namespaces and foreign fields stay intact.
+      message.swipe_info[currentIndex]!.extra = { ...message.swipe_info[currentIndex]!.extra };
+      if (message.extra[key] !== undefined) message.swipe_info[currentIndex]!.extra![key] = clone(message.extra[key]);
       for (let i = 0; i < message.swipe_info.length; i++) if (i !== currentIndex) {
         const info = message.swipe_info[i]!;
-        if (info?.extra?.solve) saveSwipe(info.extra, info.extra.solve.swipeId, i);
+        if (info?.extra?.[key]) saveSwipe(info.extra, info.extra[key].messageId ?? fallbackMessageId, info.extra[key].swipeId, i);
       }
     }
-    preserveOrphanAncestors(archive, messages);
-    metadata.solve.storage = writeMessageVariableViews(messages, archive);
-    metadata.variables = { ...metadata.variables, solve: activeVariableView(archive.commits[activeHead]!, state) };
-    compactPointers(messages);
+    preserveOrphanAncestors(archive, messages, key);
+    metadata[key].storage = writeMessageVariableViews(messages, archive, key);
+    metadata.variables = { ...metadata.variables, [key]: activeVariableView(archive.commits[activeHead]!, state) };
+    compactPointers(messages, key);
     // Reject a draft that cannot carry every referenced commit into the actual file.
-    const packed = archiveFromChat(metadata, messages);
+    const packed = archiveFromChat(metadata, messages, key);
     if (!packed || canonical(packed) !== canonical(archive)) fail('ARCHIVE_OWNERSHIP', '部分历史找不到可归档的消息/Swipe，拒绝保存');
     return [{ chat_metadata: metadata, user_name: 'unused', character_name: 'unused' }, ...messages];
   }
   async save(input: SaveDraft): Promise<void> {
     const draft = clone(input);
+    const key = this.storageKey;
     const record = draft.archive.commits[draft.commit.id];
     if (!record || canonical(record) !== canonical(draft.commit)) fail('PENDING_INVALID', '候选提交与归档记录不一致');
-    await measure(this.performance, 'adapter.save', () => this.lock(`solve:${draft.binding.chatId}`, async () => {
+    await measure(this.performance, 'adapter.save', () => this.lock(kernelWriteLockKey(draft.binding.chatId), async () => {
       this.assertCurrent(draft.binding);
-      const sourceMessage = this.ctx().chat.find(m => m.extra?.solve?.messageId === draft.binding.messageId);
-      if (draft.sourceTextDigest && (!sourceMessage || await hash(sourceMessage.mes) !== draft.sourceTextDigest)) fail('SOURCE_TEXT_CHANGED', '操作执行后原正文已变化，拒绝覆盖');
+      const sourceMessage = this.ctx().chat.find(m => m.extra?.[key]?.messageId === draft.binding.messageId);
+      if (this.blockTags !== false && draft.sourceTextDigest && (!sourceMessage || await hash(sourceMessage.mes) !== draft.sourceTextDigest)) fail('SOURCE_TEXT_CHANGED', '操作执行后原正文已变化，拒绝覆盖');
+      const expectedMes = this.blockTags !== false ? draft.text : (sourceMessage?.mes ?? draft.text);
       const remote = await this.readFile();
-      const remoteArchive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[]) : undefined;
+      const remoteArchive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key) : undefined;
       const remoteHash = remoteArchive ? await hash(remoteArchive) : null;
       const draftHash = await hash(draft.archive);
       const alreadySaved = remoteHash === draftHash;
       await assertDefinitionSnapshotUnchanged(remoteArchive, draft.archive);
       if (this.baseline === undefined) this.baseline = remoteHash;
-      if (remoteHash !== this.baseline && !alreadySaved) fail('REMOTE_HEAD_CHANGED', '磁盘上的SOLVE历史已被其他实例更新，请重新加载');
+      if (remoteHash !== this.baseline && !alreadySaved) {
+        // The disk moved since our last known state. Writing is still safe when every record on disk is also in this
+        // draft, unchanged (e.g. our own earlier attempt whose verification failed, or a native save of the same history):
+        // nothing on disk is lost. Records the draft does not have mean someone else wrote: refuse and say what differs.
+        const conflict = covers(draft.archive, remoteArchive, this.written, new Set([headKey(draft.binding)]));
+        if (conflict) fail('REMOTE_HEAD_CHANGED', `磁盘上的 ${key} 历史已被别处更新（${conflict}），为了不覆盖它们，这次没有保存。可能是另一个标签页或设备开着同一个聊天；关掉其他的，刷新页面后重试`);
+        const missing = Object.keys(draft.archive.commits).filter(cid => !remoteArchive?.commits[cid]).length;
+        this.onNotice?.('REMOTE_REBASED', `磁盘上的 ${key} 历史和上次记下的不同，但其中每条记录这次都有、内容一致（磁盘上少 ${missing} 条），照常保存`);
+      }
       const state = await measure(this.performance, 'adapter.restore', () => VerifiedHistory.recover(this.history, draft.archive, draft.commit.id));
-      if (await hash(draft.text) !== draft.commit.textDigest) fail('SAVE_TEXT_MISMATCH', '候选正文与提交摘要不对应，拒绝保存');
+      if (this.blockTags !== false && await hash(draft.text) !== draft.commit.textDigest) fail('SAVE_TEXT_MISMATCH', '候选正文与提交摘要不对应，拒绝保存');
       const chat = measureSync(this.performance, 'adapter.pack', () => this.pack(draft.archive, draft.binding, draft.text, state, draft.commit.id));
-      const views = variableViews(chat[0].chat_metadata, chat.slice(1) as HostMessage[]);
-      const viewsMatch = remote && canonical(variableViews(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[])) === canonical(views)
-        && canonical(remote[0].chat_metadata?.solve?.storage ?? null) === canonical(chat[0].chat_metadata.solve.storage)
+      const views = variableViews(chat[0].chat_metadata, chat.slice(1) as HostMessage[], key);
+      const viewsMatch = remote && canonical(variableViews(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key)) === canonical(views)
+        && canonical(remote[0].chat_metadata?.[key]?.storage ?? null) === canonical(chat[0].chat_metadata[key].storage)
         && remote[0].chat_metadata?.tainted === true;
       this.assertCurrent(draft.binding);
       if (!alreadySaved || !viewsMatch) {
+        for (const cid of Object.keys(draft.archive.commits)) this.written.add(cid);
         const result = await measure(this.performance, 'adapter.write', () => this.post('/api/chats/save', { ...this.address(), chat, force: false }));
         if (result?.ok !== true) fail('HOST_SAVE_FAILED', '酒馆没有确认保存');
       }
-      const readback = await measure(this.performance, 'adapter.readback', () => this.readFile());
-      const confirmed = readback ? archiveFromChat(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[]) : undefined;
-      if (!confirmed || await hash(confirmed) !== draftHash) fail('SAVE_VERIFY_FAILED', '保存后回读的历史与候选不一致');
-      if (readback![0].chat_metadata?.tainted !== true) fail('SAVE_VERIFY_FAILED', '保存后的固定开场保护标记缺失');
-      expandPointers(readback!.slice(1) as HostMessage[]);
-      const savedMessage = (readback!.slice(1) as HostMessage[]).find(m => m.extra?.solve?.messageId === draft.binding.messageId);
-      if (!savedMessage || savedMessage.mes !== draft.text) fail('SAVE_TEXT_MISMATCH', '保存后的正文与操作结果不对应');
-      if (canonical(variableViews(readback![0].chat_metadata ?? {}, readback!.slice(1) as HostMessage[])) !== canonical(views)) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
+      let readback: ChatFile | undefined;
+      try { readback = await measure(this.performance, 'adapter.readback', () => this.readFile()); }
+      catch (err) {
+        // Post-write transient readback failure should not block a confirmed { ok: true } save.
+        this.onNotice?.('SAVE_READBACK_SKIPPED', `保存已确认，但回读校验遇到临时网络错误：${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (readback) {
+        const confirmed = archiveFromChat(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[], key);
+        if (!confirmed || await hash(confirmed) !== draftHash) fail('SAVE_VERIFY_FAILED', '保存后回读的历史与候选不一致');
+        if (readback[0].chat_metadata?.tainted !== true) fail('SAVE_VERIFY_FAILED', '保存后的固定开场保护标记缺失');
+        expandPointers(readback.slice(1) as HostMessage[], key);
+        const savedMessage = (readback.slice(1) as HostMessage[]).find(m => m.extra?.[key]?.messageId === draft.binding.messageId);
+        if (!savedMessage || savedMessage.mes !== expectedMes) fail('SAVE_TEXT_MISMATCH', '保存后的正文与操作结果不对应');
+        if (canonical(variableViews(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[], key)) !== canonical(views)) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
+      }
       this.baseline = draftHash;
+      this.deletionSeen = false;
       this.assertCurrent(draft.binding);
       const ctx = this.ctx();
-      expandPointers(chat.slice(1) as HostMessage[]);
+      expandPointers(chat.slice(1) as HostMessage[], key);
       const liveByMessage = new Map<string, HostMessage>();
-      for (const message of ctx.chat) if (message.extra?.solve?.messageId && !liveByMessage.has(message.extra.solve.messageId)) liveByMessage.set(message.extra.solve.messageId, message);
-      // Apply only SOLVE and target text fields, preserving unrelated live host changes.
-      for (const saved of chat.slice(1) as HostMessage[]) {
-        if (saved.is_user || saved.is_system || !saved.extra?.solve?.messageId) continue;
-        const live = liveByMessage.get(saved.extra!.solve.messageId);
-        if (!live) continue;
-        live.extra ??= {}; live.extra.solve = clone(saved.extra!.solve);
-        applyMessageVariableViews(live, saved);
-        if (saved.extra?.solve?.messageId === draft.binding.messageId) { live.mes = saved.mes; live.swipes = clone(saved.swipes); }
-        live.swipe_info = clone(saved.swipe_info);
+      for (const message of ctx.chat) {
+        const msgId = message.extra?.[key]?.messageId ?? message.swipe_info?.find(s => s?.extra?.[key]?.messageId)?.extra?.[key]?.messageId;
+        if (msgId && !liveByMessage.has(msgId)) liveByMessage.set(msgId, message);
       }
-      expandPointers(ctx.chat);
-      const metadata = { ...ctx.chatMetadata, tainted: true, solve: clone(chat[0].chat_metadata.solve),
-        variables: { ...ctx.chatMetadata.variables, solve: clone(chat[0].chat_metadata.variables.solve) } };
+      // Apply only this namespace and (when blockTags is enabled) target text fields, preserving unrelated live host changes.
+      for (const saved of chat.slice(1) as HostMessage[]) {
+        const msgId = saved.extra?.[key]?.messageId ?? saved.swipe_info?.find(s => s?.extra?.[key]?.messageId)?.extra?.[key]?.messageId;
+        if (saved.is_user || saved.is_system || !msgId) continue;
+        const live = liveByMessage.get(msgId);
+        if (!live) continue;
+        live.extra ??= {};
+        if (saved.extra?.[key]) live.extra[key] = clone(saved.extra[key]); else delete live.extra[key];
+        applyMessageVariableViews(live, saved, key);
+        if (this.blockTags !== false && msgId === draft.binding.messageId) { live.mes = saved.mes; live.swipes = clone(saved.swipes); }
+        if (Array.isArray(saved.swipe_info)) {
+          live.swipe_info ??= [];
+          for (let i = 0; i < saved.swipe_info.length; i++) {
+            const sInfo = saved.swipe_info[i];
+            if (!sInfo) continue;
+            live.swipe_info[i] ??= {};
+            if (sInfo.extra?.[key]) {
+              live.swipe_info[i]!.extra ??= {};
+              live.swipe_info[i]!.extra![key] = clone(sInfo.extra[key]);
+            } else if (live.swipe_info[i]?.extra?.[key]) delete live.swipe_info[i]!.extra![key];
+          }
+        }
+      }
+      expandPointers(ctx.chat, key);
+      const metadata = { ...ctx.chatMetadata, tainted: true, [key]: clone(chat[0].chat_metadata[key]),
+        variables: { ...ctx.chatMetadata.variables, [key]: clone(chat[0].chat_metadata.variables[key]) } };
       if (ctx.updateChatMetadata) ctx.updateChatMetadata(metadata, true); else Object.assign(ctx.chatMetadata, metadata);
       // A disk-only refresh may fail to align old live text; advance native writes only after applying a confirmed view.
       this.nativeBaseline = draftHash;
@@ -365,17 +535,23 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   }
   /** Backfill old chats and persist a selected Swipe snapshot without executing or creating actions. */
   async syncVariables(archive: Archive, headId: string): Promise<void> {
+    const key = this.storageKey;
     const commit = archive.commits[headId];
     if (!commit) fail('BROKEN_HISTORY', '当前快照缺少对应提交');
     const index = this.ctx().chat.findIndex(message => !message.is_user && !message.is_system
-      && message.extra?.solve?.messageId === commit.binding.messageId && message.extra?.solve?.swipeId === commit.binding.swipeId);
+      && message.extra?.[key]?.messageId === commit.binding.messageId && message.extra?.[key]?.swipeId === commit.binding.swipeId);
     if (index < 0) fail('STALE_BINDING', '当前快照的消息或回复版本已切换');
     const text = this.ctx().chat[index]!.mes, binding = this.binding(index);
     await this.save({ archive, commit, binding, text, expectedHead: headId, sourceTextDigest: await hash(text) });
   }
 }
 
+const localLocks = new Map<string, Promise<unknown>>();
 export function browserWriteLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
   if (globalThis.navigator?.locks) return navigator.locks.request(name, fn) as Promise<T>;
-  return fn();
+  const prev = localLocks.get(name) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const cleanup = next.catch(() => undefined).finally(() => { if (localLocks.get(name) === cleanup) localLocks.delete(name); });
+  localLocks.set(name, cleanup);
+  return next;
 }

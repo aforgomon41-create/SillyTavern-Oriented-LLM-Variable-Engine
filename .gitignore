@@ -1,5 +1,6 @@
 node_modules/
 dist/
+_site/
 coverage/
 *.tsbuildinfo
 .env
@@ -8,3 +9,6 @@ coverage/
 test-results/
 artifacts/
 评估证据/
+design/statusbar-preview/out/
+design/debug-preview/out/
+design/preview/out/

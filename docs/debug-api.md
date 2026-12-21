@@ -1,4 +1,4 @@
-# SOLVE 0.9.0-dev.8 调试与恢复 API
+# SOLVE 0.9.0-preview.1 调试与恢复 API
 
 调试界面通过本文件的接口工作。所有正式状态修改仍走操作归档；读取和预演不会直接写聊天。
 
@@ -6,7 +6,7 @@
 
 原生扩展加载后使用 `SOLVE.register(definition, {characters, attach})`。`characters` 是明确绑定的角色头像文件名数组，例如 `['测试角色.png']`；`attach` 接收下方的控制器配置。页面刷新后需要作者脚本再次注册定义。已有聊天按定义指纹选取已注册版本，未绑定的新角色不自动初始化。
 
-也可用 `SOLVE.attach(definition, options)` 手动绑定当前聊天。`SOLVE.controller` 返回当前控制器，未绑定时为 undefined。`SOLVE.sessions.getStatus()` 返回自动绑定状态及缺失定义等原因；`SOLVE.sessions.subscribe(listener)` 观察变化；`SOLVE.detach()` 停止自动绑定并释放实例。
+也可用 `SOLVE.attach(definition, options)` 手动绑定当前聊天。`SOLVE.controller` 返回当前控制器，未绑定时为 undefined。`SOLVE.sessions.getStatus()` 返回自动绑定状态及缺失定义等原因；`SOLVE.sessions.subscribe(listener)` 观察变化；`SOLVE.detach()` 停止自动绑定并释放实例。页面上有 SOLVE 界面时，没有存档的聊天停在 `phase: 'choose'`（等玩家在弹窗里选）或 `'off'`（玩家选了不用），`getStatus().candidates` 列出可选的结构；`SOLVE.sessions.choose(key)` 用其中一个绑定当前聊天，`SOLVE.sessions.turnOff()` 记下这个聊天不用。`SOLVE.uninstall()` 把 SOLVE 从页面上完整卸下（界面、钩子、注入、全局变量）。
 
 缺少原定义时，`await SOLVE.sessions.inspectArchive(commitId?)` 可以只读查看归档和已执行状态；它不运行作者函数，也不允许用其他版本重放。
 
@@ -25,7 +25,7 @@
 
 以下例子中的 `backend` 为 `SOLVE.controller`。
 
-操作指南可通过 `SOLVE.getGuide(tag?)`、载体入口 `lease.getGuide(tag?)` 或 `backend.getGuide(tag?)` 读取，结果与 `{{solve_guide}}` / `{{solve_guide::combat}}` 共用筛选逻辑。tag是模块名；省略时包含全局指南。支持条件表达式与纯同步条件函数，具体写法见 [authoring.md](authoring.md)。当前聊天未绑定、未就绪或所选历史未对齐时拒绝读取，条件错误包含指南来源。`getContextPreview().guide` 也展示筛选后的指南。
+操作指南可通过 `SOLVE.getGuide(tag?)`、载体入口 `lease.getGuide(tag?)` 或 `backend.getGuide(tag?)` 读取，结果与 `{{solve_guide}}` / `{{solve_guide::combat}}` 共用筛选逻辑。tag是模块名；省略时包含全局指南。支持条件表达式与纯同步条件函数，具体写法见 [authoring.md](authoring.md)。当前聊天未绑定、未就绪或所选历史未对齐时拒绝读取，条件错误包含指南来源。`getContextPreview().guide` 也展示筛选后的指南，`getContextPreview().schema` 是 `{{solve_schema}}` 的数据结构说明。
 
 | 方法 | 返回内容 |
 |---|---|
@@ -125,7 +125,7 @@ dev.3 的 IndexedDbCache 支持容量选项、getStats()、pruneSnapshots() 和 
 
 `exportDebugReport({includeState,includeText})` 返回本地可导出的对象，默认不附完整状态与正文；历史动作及 Patch 仍可能含角色变量值。界面应说明导出内容，让用户自行决定是否分享，不自动上传。
 
-调试面板已接入上述接口。`SOLVE.openDebugger()` 打开、`SOLVE.closeDebugger()` 关闭；扩展会显示右下角入口。SessionManager 状态额外包含当前 chatId，供界面隔离不同聊天的只读结果。0.9 开发版已增加 author、compileAuthorDefinition、compose、registerWorldInfo/readWorldInfo、条件指南和Facet生命周期，见 [authoring.md](authoring.md)；指南正文热更新、关键词触发和复杂查询仍待推进。世界书固定声明坏掉或原包缺失时，sessions.inspectArchive() 仍可只读检查合法 Patch 事实。
+调试面板已接入上述接口。`SOLVE.openDebugger()` 打开旧版调试工作台、`SOLVE.closeDebugger()` 关闭；页面入口在左下角魔法棒菜单（SOLVE 设置 / 调试 / 结构制作），不再显示右下角浮动按钮。SessionManager 状态额外包含当前 chatId，供界面隔离不同聊天的只读结果。0.9 开发版已增加 author、compileAuthorDefinition、compose、registerWorldInfo/readWorldInfo、条件指南和Facet生命周期，见 [authoring.md](authoring.md)；指南正文热更新、关键词触发和复杂查询仍待推进。世界书固定声明坏掉或原包缺失时，sessions.inspectArchive() 仍可只读检查合法 Patch 事实。
 
 dev.5 的 getStatus().facetHooksPending 表示保存后回调队列的未完成数量，与正常保存 busy 分开。高级集成可 await controller.runtime.settledHooks() 等待当前及连带回调结束，并通过 runtime.getHookErrors() 读取最近最多100条回调失败；控制器日志记为 FACET_HOOK_FAILED。回调内部不能等待自身队列结束。通知失败不改变已确认保存结果，期间新状态会使旧基线上的回调操作被拒绝。
 
@@ -136,3 +136,7 @@ dev.5 的 getStatus().facetHooksPending 表示保存后回调队列的未完成�
 保护覆盖安装了当前共享运行时、经酒馆标准 `/api/chats/save` 发出的请求，包括原生 gzip 压缩。未加载运行时的页面、其他浏览器、直接修改服务器文件和第三方另设保存入口不共享这把浏览器锁，不能承诺跨这些入口的原子保存。这里的“锁”指同源标签页按顺序保存，避免两页同时覆盖同一聊天。
 
 0.8.0 新增 `dynamic.js` 与 `embedded.js`。它们返回一个脚本作用域的 SOLVE 接口，支持 `register()`、`controller`、`sessions`、`openDebugger()`、`closeDebugger()` 和引擎工具。脚本关闭时自动 `dispose()` 注销自己的定义；也可主动调用。原生页面上的 `SOLVE.distribution()` 返回是否有原生载体以及当前脚本提供者列表，只用于检查。接入示例及版本、拦截边界见 [distributions.md](distributions.md)。
+
+## 官方结构相关接口（claude/dev）
+
+`setSettings`、`getSettings`、`getComputed`、`getDisplay`、`getMigration` 与全局 `SOLVE.bgm` 的说明见 [官方数据结构 11.4](official-structure.md#114-新增的控制器与全局接口)。

@@ -12,6 +12,10 @@ SOLVE 从 0.7.1 起采用 **AGPL-3.0-only**（GNU Affero General Public License 
 
 分发包的 SOURCE_CODE.md 和面板页脚给出对应版本的源码入口。维护修改版时，应同步修改源码链接、版本号和构建信息，向用户提供实际运行版本的对应源码，包括适用的依赖修改和构建/安装资料；不能只提供上游项目链接来代替自己修改的源码。
 
+## 远程加载无头微内核（Kernel v1）
+
+第三方脚本或预设通过 `dist/kernel.min.js`（如 jsDelivr `@gh-pages/kernel-v1/` 或自托管目录）远程加载 SOLVE Kernel v1 时，须保留构建产物顶部的 AGPL-3.0-only banner 与同目录的 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.txt` 及 `SOURCE_CODE.md`，并在发布渠道提供对应版本的完整源码（如发布包内 `SOURCE_CODE.zip` 或对应仓库标签）。`npm run build:pages` 已在 `_site/kernel-v1/` 中自动携带上述合规文件。
+
 ## 历史版本
 
 0.7.0 已以 Apache-2.0 公开发布。已授出的许可继续有效；本次变更不会追溯撤销此前获得的权利，也不会重写 v0.7.0 标签或替换它的安装包。当前 0.7.1 与后续本项目更新采用其各自明确声明的许可。

@@ -1,5 +1,95 @@
 # SOLVE 引擎与调试面板验证记录
 
+## 2026-12-21 原生删楼到 `#0` 楼与外部脚本篡改楼层变量保存放行修复
+
+基线：`main` @ `d985972`，环境：Node.js v22.19.0、Windows PowerShell。
+
+### 修复内容
+
+- **`src/host/sillytavern.ts`**：
+  - `prepareNativeSaveGuard()` 将 `ARCHIVE_OWNERSHIP` 严格收窄为真正的单楼开场重建覆写（`body.chat.length === 2` 且未 `tainted`，或单楼聊天未经过删除事件即被替换）；删空聊天（`body.chat.length === 1`）与多楼删回 `#0` 楼（含 `compatibleAdoption` 锚点在 `#2+` 楼）均放行。
+  - `prepareNativeSaveGuard()` 遇到 `incoming` 因外部美化/MVU 脚本抹除 `variables[0][key]` 导致的 `STORAGE_MISSING` / `STORAGE_HEAD_MISMATCH` 时不再抛出阻断 `/api/chats/save`，改为记录 `NATIVE_SAVE_STORAGE_DEGRADED` 告警并经 `onDegraded` 降级标记该命名空间 dirty。
+  - `confirmNativeSaveGuard()` 在无归档/零 commits 或 `STORAGE_MISSING`/`STORAGE_HEAD_MISMATCH` 时将 `baseline` 与 `nativeBaseline` 同步重置为 `null`；`covers()` 对零 commits 的空归档头视为无冲突。
+- **`src/host/controller.ts`**：
+  - `runDeleted()` 在 `chat.length === 0` 或无存活 commits 时改为优雅调用 `resetToEmptyArchive()`（清理失效头元数据、建立内存 `pending-greeting` 占位归档、清空 `nativeHistoryChanged` 与基线，不抛 `BROKEN_HISTORY`）。
+  - 新增 `ensureAnchoredArchive()` 在首次写入（`processMessageInternal` / `submitUserInternal`）前将单提交 `pending-greeting` 占位归档重锚至真实楼层，避免 `pack()` 抛出 `ARCHIVE_OWNERSHIP`。
+- **体积红线调整**：按用户确认将 `dist/kernel.min.js` gzip 上限由 `120 KB`（`122,880 B`）适当放宽至 `128 KB`（`131,072 B`）。
+
+### 自动检查与产物体积
+
+- `npm run check:portable`：**308/308** 测试通过（新增 [native-delete-guard.test.ts](../tests/native-delete-guard.test.ts) 4 项验收测试：删空聊天放行不报 `BROKEN_HISTORY`、`compatibleAdoption` 锚点 `#2` 删回 `#0` 放行且后续新回复正常 `$set`、`#0` 楼被 MVU 抹除 `variables[0][key]` 降级放行不抛 `STORAGE_MISSING`、未 `tainted` 单楼开场覆写仍被 `ARCHIVE_OWNERSHIP` 拦截；同步修正 `tests/kernel.test.ts` 中对未 `tainted` 单楼覆写夹具的构造）。
+- `dist/kernel.min.js`：**405,677 B** / gzip **123,029 B**（≤ `131,072 B` / 128 KB，余量 `8,043 B`），SHA-256 `1b126a2f4c5fe5bfdfd25666e6b6be66c2418a9cabf8b8a8a75a6e39f2f8e29d`。
+- `dist/kernel-loader.min.js`：4,871 B / gzip 2,251 B（≤ 4,096 B）。
+
+## 2026-12-20 `adopt()` 集合默认值平滑升级修复（`fix/adopt-collection-defaults`）
+
+基线：`main` @ `756fee3`，环境：Node.js v22.19.0、Windows PowerShell。
+
+### 修复内容
+
+- **`src/adopt.ts`**：`mergeDataWithDefaults()` 在对象缺失字段且 `defObj` 无键时，通过 `hasDefault()` / `defaultFromSchema()` 安全物化字段 Zod schema 上的 `default` / `prefault` 默认值（不覆写既有值、不对既有值重跑 `transform`、支持递归对象/数组/`tuple`/`catchall`）；`verifyAdoption()` 新增可选 `onMismatch` 回调记录首个失配 `genesisId`/`commitId`（跳过语义版本错误）。
+- **`src/host/controller.ts`**：`adopt()` 的 `schemaChanged` 检查在末楼状态无差异时按需单点复核 `mismatchInfo`（兼容边界 (a)：早期提交缺字段、末楼经 `.passthrough()` 已含值）；`this.core.initialize()` 抛错时回退抛出 `strictError`（确保 `validateState` 拒绝仍记录 `ADOPT_REFUSED`）；平滑升级清理指针时一并清理 `anchorIndex` 上非当前 swipe 的旧命名空间指针/槽位，并在 `adapter.save()` 失败时回滚内存删除（边界 (b)）。
+
+### 自动检查与产物体积
+
+- `npm run check:portable`：**304/304** 测试通过（新增 [adopt-collection-defaults.test.ts](../tests/adopt-collection-defaults.test.ts) 6 项回归测试：场景 A 仅 `z.record` 值 schema 新增默认、场景 B 顶层+`z.record` 新增默认、`z.array` 元素新增默认与引用隔离、`.passthrough()` 保留+边界 (a)+`mergeDataWithDefaults` 零 `transform` 重跑、反向红线拒绝、边界 (b) `anchorIndex` 多 Swipe 平滑迁移）。
+- `dist/kernel.min.js`：**402,989 B** / gzip **122,309 B**（仍守住 ≤ `122,880 B` / 120 KB 上限，余量 `571 B`），SHA-256 `695e99f806e5a4cc5b74eacbc482f407b3609ebdd449e7b8f42fb17a424b788c`。
+- `dist/kernel-loader.min.js`：4,871 B / gzip 2,251 B（≤ 4,096 B）。
+
+## 2026-12-20 SOLVE Kernel v1 无头微内核与多命名空间拆分（`feat/kernel-v1`）
+
+基线：`0.9.0-preview.1`（`main` @ `7b39ce5`），分支：`feat/kernel-v1`（未合入 `main`），环境：Node.js v22.19.0、Windows PowerShell。
+
+### 自动检查与构建命令结果
+
+| 命令 | 结果 | 关键指标 |
+| --- | --- | --- |
+| `npm run check:portable` | 通过 | `tsc --noEmit` 0 错误；**298/298** 测试通过（既有 291 项 + Kernel v1 专项 7 项）；全载体与 Kernel 构建通过；`scripts/test-bundle.mjs`（含 `kernel-manifest.json` 摘要校验与裁剪后 `zod` 运行时冒烟）通过 |
+| `npm run build:pages` | 通过 | 生成 `_site/latest/` 与锁主版本 `_site/kernel-v1/`（均含 `kernel.min.js`、`kernel-manifest.json`、`kernel-loader.min.js` 及 `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.txt`/`SOURCE_CODE.md`） |
+| `npm run package` + `npm run test:release` | 通过 | 版本、三载体、Kernel 产物、源码归档一致性、CRC、SHA-256 校验和与确定性全部通过 |
+
+### Kernel v1 产物实测体积
+
+| 产物 | 未压缩（字节） | gzip（字节） | 预算上限 | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| `dist/kernel.min.js` | 401,339 | 121,749 | 122,880（120 KB） | `3f6dc6112150edbe17c512968cfdedb2237dad7494793213c9cc451b55a7e032` |
+| `dist/kernel-loader.min.js` | 4,871 | 2,251 | 4,096（4 KB） | — |
+
+说明：首次构建 `kernel.min.js` gzip 为 187,763 B，经 esbuild metafile 定位到 `zod/v4/locales/*`（64 个语言包占 263,831 B）以及 `src/kernel-engine.ts` 重导出了 `structure.ts`、`interact.ts` 与 BGM 工具。通过新增 `scripts/kernel-build-plugin.mjs`（仅作用于 `kernel.min.js`，裁剪未使用的语言包与 JSON-Schema/核心 barrel，并在 `build.mjs` 断言命中计数）并将上述上层导出移回 `src/index.ts` 后，gzip 降至 **121,749 B**（保留 1,131 B 余量），未放宽阈值，且所有完整载体保持不变。
+
+### 审计修复项（P0 + P1 + P2）
+
+- **P0-1**：`src/kernel-loader.ts` 在宿主 `scope.document.head` 通过 `<script type="module">` 执行 Blob URL（避免助手 `iframe` 卸载冻结闭包/定时器），仅无 DOM 时回退 `import()`。
+- **P0-2**：`rebindSwipeDeletionNamespace` 保留格式 3 紧凑 `ref` 与非枚举元数据；`adapter.binding()` 已绑定时不抹除 `ref`；`pack()` 在克隆副本中剔除兄弟格式 3 命名空间未提交的空 stub；`processMessage()` 在 `blockTags: false && mode === 'in-band'` 时早退避免污染 `extra[key]`。
+- **P0-3**：新增 `KERNEL_RELEASE_FULL`，使 `native: true` 下显式 `SOLVE.uninstall()` 完整销毁 `'solve'` 会话并注销 7 个宏，同时保留兄弟命名空间。
+- **P0-4**：`/api/chats/save` 联合护栏实时校验 `ctx.chatId === body.file_name`，`validateNativeSave` 遇聊天切换 `STALE_BINDING` 静默放行而不误标脏或阻断保存，保存后回读改用存活控制器。
+- **P1/P2**：同命名空间多租约通过 `Proxy` 绑定默认 `owner` 并在 `dispose()` 注销；修复 `solve_generation_interceptor` 重复记录 `REQUEST_UNTRACKED`；无头命名空间跳过 `GENERATION_STARTED`/`GENERATION_ENDED` 渲染等待与冗余 `saveChat()`；`upgradeToFull` 去重触发 hook 并继承 `fullDebugger`，完整载体立即挂载 `fetch` 与拦截器；`kernel-loader.ts` 校验同源 manifest URL、以原始 `Uint8Array` 缓存并透传 `scope.indexedDB`/`scope.crypto`；`runDeleted()` 空值保护与 `operator` 透传自定义 `blockTags`；`IndexedDbCache` 新 `'solve'` 元数据显式标记 `namespace: 'solve'` 并在清理时保护其他命名空间键；`dynamic.ts` 前置抛出 `KERNEL_ABI_INCOMPATIBLE`；`openNamespace` 补齐 `enableStatusBar`/`enableLauncher` 冲突校验；`kernel-build-plugin.mjs` 增加命中计数 sink 断言。
+
+### 新增 7 项专项测试（`tests/kernel.test.ts`）
+
+1. 无 UI 依赖与体积 / manifest 守卫（带 AGPL banner 内存构建、插件命中计数断言、metafile 禁入检查、`kernel.min.js` gzip ≤ 120 KB、`kernel-loader.min.js` gzip ≤ 4 KB、`kernel-manifest.json` 摘要一致）。
+2. 双命名空间并发写入与保存回读（`'solve'` + `'kami'` 共享 `solve-kernel:${file_name}` 锁、`binding()` 保留格式 3 `ref`、未提交 stub 不泄漏、JSON/gzip 原生保存不丢失第三方字段、未绑定聊天与群聊不阻断、切聊天不抛 `STALE_BINDING`、清空 `'kami'` 被 `ARCHIVE_OWNERSHIP` 拦截）。
+3. 双命名空间 Swipe 切换与单次位移删除（仅挂载 1 个 `MESSAGE_SWIPE_DELETED` 监听，`message.variables` 仅位移一次，双方存活 Swipe 的格式 3 `ref`、`headId`、`nativeIndex` 与第三方槽位完全对齐）。
+4. 双顺序启动竞态与 `upgradeToFull`（先完整 SOLVE 后 Loader 零下载复用；先 Kernel 打开 `'kami'` 后完整 SOLVE 原地热接管保留活跃控制器与缓存且重复调用仅触发一次 hook；并发 `loadSolveKernel` 合并为单次远端拉取并通过 `document.head` 注入；离线 IDB 缓存命中、跨源 manifest URL 与 SHA-256 校验失败回退备源）。
+5. ABI 握手与跨主版本 / 冲突校验（同主版本复用、跨主版本 `KERNEL_ABI_INCOMPATIBLE`、`RUNTIME_COLLISION`、`NAMESPACE_STORAGE_CONFLICT`、`BLOCK_TAG_CONFLICT`、`enableStatusBar`/`enableLauncher` `NAMESPACE_OPTION_CONFLICT`）。
+6. `scope: 'all-chats'` 与无头零干扰验证（跨角色自动绑定、群聊跳过、同优先级多定义报 `AMBIGUOUS_DEFINITION`、禁用 gate 不写 `kami_off`；忙态零等待、零 `toastr`、零正文改写、零宏污染、`GENERATION_STARTED`/`ENDED` 零冗余 `saveChat()` 与零空 `extra['kami']`、`waitBeforeRequest: false` + 自定义标签单次记录 `REQUEST_UNTRACKED`，而 `'solve'` 保留 7 宏、`toastr.warning` 与默认行为）。
+7. 单命名空间 `dispose()` 与 `IndexedDbCache` 清理隔离（释放 `'kami'` 不影响 `'solve'` 7 宏与钩子；非 `native` 全部释放后恢复 `fetch` 并移除拦截器与监听；`native: true` 下 `SOLVE.uninstall()` 清理 `'solve'` 且保留 `'kami'`；同命名空间多租约 `dispose()` 仅注销本租约 `owner`；同 `sessionId` 键隔离、`solve` 无前缀零迁移、带冒号 `sessionId` 隔离与 `clearSnapshots()` 严格按命名空间隔离）。
+
+尚未覆盖：真实 SillyTavern 1.19.x 浏览器页面内双命名空间联调、远端 jsDelivr CDN 实网加载与离线缓存二次启动实测。
+
+## 2026-11-08 官方数据结构与引擎新能力（claude/dev）
+
+环境：本机测试酒馆 SillyTavern 1.19.0 + 酒馆助手 4.11.3，假模型（卡密预设仓库 `test/mock-llm/server.mjs`）按脚本排队回复；SOLVE 以原生扩展安装（dist 复制到 third-party/solve）。脚本 `scripts/live-official.mjs` 创建随机命名的测试角色，通过真实发送消息、生成、保存、刷新和重新生成完成检查，结束后删除角色及聊天。
+
+| 视口 | 结果 |
+| --- | --- |
+| 电脑 1440×900 | 21/21 通过 |
+| 手机 390×844 | 21/21 通过 |
+
+覆盖：绑定官方结构；轮次等于楼层号；关键事件自动盖轮次；新角色自动补齐默认值与空缺属性；好感度单次变化截断；模型写轮次被拒绝；清单到预警线后整理指令进入模型实际收到的提示词；到上限拒绝新增；玩家设置与互斥组切换在刷新后从聊天恢复；迁移指令进入实际提示词且只出现一次；超凡计算值进入提示词、休眠体系不进入；不在场角色与社交的声明式投影；重新生成同一楼层轮次不变；背景音乐按场景情绪选曲并在点击后播放；刷新后轮次恢复；页面无 SOLVE 错误（刷新瞬间被中断的 3 条酒馆助手请求另计）。
+
+自动检查：`npm run check:portable` 通过（类型检查、245 项 Node 回归、三载体构建与构建包运行）。尚未覆盖：真实模型连接、独立操作模型模式、动态导入与卡内单文件两种载体。
+
 ## 2026-11-08 协作基线整理
 
 开发基线为0.9.0-dev.8。本次整理贡献指南、文档目录、当前状态和PR模板，并将协作指南及其链接页面加入源码包与运行分发包。
@@ -339,6 +429,10 @@ DSH 本轮启动获准，实际使用用户允许的 agent2api / deepseek-v4.1-f
 最后发出了切换到动态测试角色的指令，随后浏览器工具的自动检查因额度失败而没有执行下一步；工具切换后，Windows 电脑操作工具又明确拒绝访问 Microsoft Edge。因此，**最后一次动态/原生切换的页面复核和恢复原预设尚未完成**。测试前的预设名称是 `kami-v0.92-100-20261021`，测试专用预设为 `SOLVE_实机验收_44a45a8a`。有浏览器访问权限后需恢复；手动也可在酒馆输入 `/preset kami-v0.92-100-20261021`。三个验收角色、聊天、专用预设和测试扩展保留，便于复核。
 
 本轮没有完整验收所有停止/删除/分支/独立操作模型入口、PNG 导出再导入、多标签并发、不同引擎版本共存，以及第三方直接联网请求；这些不能由三种分发的主流程通过推定为全部通过。脚本传输检查的覆盖范围见 [distributions.md](distributions.md)。最后一轮 DSH 定向复核因 SERVER 失败，没有计为审查通过；主代理已核对当前改动并完成上述实机和自动验证。后来自动回传的其他审查属于更早版本，不能当作当前未修复问题清单。
+
+### 2026-11-09 酒馆里的状态栏（0.9.0-dev.8 工作区，claude/dev）
+
+本机测试酒馆（SillyTavern 1.19 + 酒馆助手 + 卡密预设）+ 假模型，`node scripts/live-statusbar.mjs`，四种组合各 17 项全部通过：电脑 1440 / 手机 390 × 卡密皮肤 / SOLVE 默认皮肤（`--skin=solve`）。覆盖：挂载、有数据时显示横条、展开面板、点「使用」改物品数量、玩家操作块与旁白写进回复、「下一轮告诉模型」、撤销恢复数量与正文、下一轮请求带「玩家在状态栏中：…」且不含操作块数据、设置页关模块（页签消失）、清单上限保存到聊天、模型回复期间锁定、页面无报错。实机发现并修正：手机上酒馆给 `<html>` 加 transform 导致横条定位到屏幕外（宿主层改为自身作定位参照）。
 
 ## 0.7.1 历史验证记录
 

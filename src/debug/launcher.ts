@@ -1,6 +1,7 @@
 /** The host only owns the launcher; all React/Radix UI is isolated in a same-origin iframe. */
 let frame: HTMLIFrameElement | undefined;
 let modal: HTMLDialogElement | undefined;
+let boundDoc: Document | undefined;
 let returnFocus: HTMLElement | null = null;
 const escapeClose = (event: KeyboardEvent) => {
   if (event.key === "Escape") closeDebugger();
@@ -11,7 +12,8 @@ export function closeDebugger(): void {
   modal?.remove();
   modal = undefined;
   frame = undefined;
-  document.removeEventListener("keydown", escapeClose);
+  (boundDoc ?? document).removeEventListener("keydown", escapeClose);
+  boundDoc = undefined;
   returnFocus?.focus();
   returnFocus = null;
 }
@@ -41,6 +43,7 @@ export function openDebugger(target: string | DebugTarget, doc: Document = docum
   doc.body.append(modal);
   modal.showModal();
   frame.focus();
+  boundDoc = doc;
   doc.addEventListener("keydown", escapeClose);
 }
 export function installLauncher(target: string | DebugTarget | (() => void), doc: Document = document): void {

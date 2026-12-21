@@ -65,8 +65,13 @@ test('脚本载体独立运行和清理，不遗留监听器；已停用脚本�
   await next.dispose();
 });
 
-test('版本不匹配和旧入口覆盖均明确拒绝', () => {
-  assert.throws(() => installRuntime({ scope: { __SOLVE_RUNTIME_V1__: { api: { version: VERSION + '-old' } } } }), /版本冲突/u);
+test('多版本共存按高版本接管或复用，无握手旧入口仍明确拒绝', () => {
+  const oldScope: any = { __SOLVE_RUNTIME_V1__: { api: { version: '0.1.0-old' } } };
+  const taken = installRuntime({ scope: oldScope });
+  assert.equal(taken.version, VERSION);
+  const newerScope: any = { __SOLVE_RUNTIME_V1__: { api: { version: '99.0.0' } }, SOLVE: { version: '99.0.0' } };
+  const reused = installRuntime({ scope: newerScope });
+  assert.equal(reused.version, '99.0.0');
   assert.throws(() => installRuntime({ scope: { SOLVE: {} } }), /未参与握手/u);
 });
 
@@ -75,7 +80,7 @@ test('同一原生定义可绑定多个角色而不丢失之前绑定', async ()
   const api = installRuntime({ scope: { SillyTavern: { getContext: () => env.ctx }, fetch: env.fetcher, crypto }, native: true });
   await api.register(env.def, { characters: ['test.png'] });
   await api.register(env.def, { characters: ['another.png'] });
-  assert.deepEqual(api.sessions.getStatus().registered[0]?.characters, ['test.png', 'another.png']);
+  assert.deepEqual(api.sessions.getStatus().registered.find(r => r.id === env.def.id)?.characters, ['test.png', 'another.png']);
   api.detach();
 });
 
@@ -89,7 +94,7 @@ test('真实overswipe保留旧正文和extra时，新回复从父状态开始并
   message.swipe_id = message.swipes!.length;
   await env.emit('swipe', 1);
   assert.equal(controller.getStatus().ready, true);
-  let blocked = false; controller.intercept([], 0, () => { blocked = true; });
+  let blocked = false; await controller.intercept([], 0, () => { blocked = true; });
   assert.equal(blocked, false);
   await env.emit('start', 'swipe', {}, false);
   message.mes = '另一回复。<solve_operate>{"$inc":{"@alice.hp":-25}}</solve_operate>';

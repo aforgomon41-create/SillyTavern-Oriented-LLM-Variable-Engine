@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { assertJson, at, canonical, clone, covered, fail, hash, matches, pointer, safeKey } from './json.js';
-import type { CompiledDefinition, Definition, ExecutionContext, Feedback, Json, LogicalState, NumericRule } from './types.js';
-import { compileGuideRules, describeGuideRules } from './guides.js';
+import type { CompiledDefinition, Definition, ExecutionContext, Feedback, Json, LogicalState, ModuleSpec, NumericRule } from './types.js';
+import { compileGuideRules } from './guides.js';
 import { hasInline, isAuthorPrepared } from './inline.js';
 import { compileAuthorDefinition } from './authoring.js';
 import { copyFacets, describeFacetHooks } from './facets.js';
+import { assertUniqueHolds, describeProjection, formulaName } from './features.js';
 
 export function unwrap(schema: any): any {
   for (let i = 0; i < 32; i++) {
@@ -32,7 +33,12 @@ export function childSchema(schema: any, key: string): any {
     const left = childSchema(d.left, key), right = childSchema(d.right, key);
     return left && right ? z.intersection(left, right) : left ?? right;
   }
-  if (d?.type === 'union') return undefined; // validate the enclosing union as a whole
+  if (d?.type === 'union') {
+    // Descend only when exactly one option has this child (e.g. a gauge {value, max} or a text);
+    // the enclosing union is still validated as a whole.
+    const found = (d.options as any[]).map(option => childSchema(option, key)).filter(Boolean);
+    return found.length === 1 ? found[0] : undefined;
+  }
   return undefined;
 }
 export function schemaAt(schema: any, parts: string[]): any {
@@ -61,7 +67,9 @@ function schemaDescription(schema: any, seen = new Set<any>()): Json {
   if (d.entries) result.entries = d.entries;
   if (d.checks) result.checks = d.checks.map((c: any) => {
     const def = c._zod?.def ?? {};
-    return Object.fromEntries(Object.entries(def).filter(([, v]) => ['string', 'number', 'boolean'].includes(typeof v))) as Json;
+    const out = Object.fromEntries(Object.entries(def).filter(([, v]) => ['string', 'number', 'boolean'].includes(typeof v))) as Record<string, Json>;
+    if (def.pattern instanceof RegExp) { out.pattern = def.pattern.source; out.flags = def.pattern.flags; }
+    return out as Json;
   });
   // Function behavior/dependencies are identified by the author's immutable definition version.
   // Zod exposes defaultValue as a getter, including for callbacks. Never sample it
@@ -99,18 +107,31 @@ export async function compilePrepared(definition: Definition): Promise<CompiledD
       p = definition.modules[p]?.parent;
     }
     for (const path of m.paths) path.split('.').forEach(k => { if (k !== '*') safeKey(k); });
+    if (m.exclusive) safeKey(m.exclusive);
   }
   for (const ref of definition.refs ?? []) {
     const allowed = ref.kind === 'single' ? ['null', 'unset', 'restrict'] : ref.kind === 'array' ? ['remove', 'restrict'] : ['unset', 'restrict'];
     if (!allowed.includes(ref.onDelete)) fail('REF_DELETE_POLICY', `${ref.kind} 引用不支持 ${ref.onDelete} 清理策略`);
   }
+  const engineRules = describeEngineRules(definition);
+  const nonEmptyInitial = definition.initialData && typeof definition.initialData === 'object' && !Array.isArray(definition.initialData)
+    ? Object.keys(definition.initialData).length > 0 : definition.initialData !== undefined;
   const metadata = { id: definition.id, version: definition.version, schemaShape,
     entities: definition.entities ?? [], refs: definition.refs ?? [], modules: definition.modules ?? {},
     numeric: definition.numeric ?? {}, readonly: definition.readonly ?? [], internal: definition.internal ?? [],
     templates: definition.templates ?? {}, prefabs: definition.prefabs ?? {},
-    ...(definition.runtimeBindings !== undefined ? { runtimeBindings: definition.runtimeBindings } : {}) };
+    ...(nonEmptyInitial ? { initialData: definition.initialData } : {}),
+    ...(definition.validateState ? { hasValidateState: true } : {}),
+    ...(definition.runtimeBindings !== undefined ? { runtimeBindings: definition.runtimeBindings } : {}),
+    // Only present when used, so fingerprints of existing definitions are unchanged.
+    ...(engineRules ? { engineRules } : {}) };
   const outputShape = definition.outputSchema ? schemaDescription(definition.outputSchema) : null;
-  const fingerprint = await hash({ ...metadata, outputShape, ...(guides.length ? { guides: describeGuideRules(guides) } : {}), ...(facetRuntime.length ? { facetRuntime } : {}) });
+  // The fingerprint pins what decides execution results, so a chat replays the same way forever.
+  // Text written for the model (module guides and labels, guides) only shapes prompts: editing it keeps old chats usable.
+  const ruleModules = Object.fromEntries(Object.entries(metadata.modules).map(([name, m]) => {
+    const { guide: _guide, label: _label, ...rule } = m as ModuleSpec; return [name, rule];
+  }));
+  const fingerprint = await hash({ ...metadata, modules: ruleModules, outputShape, ...(facetRuntime.length ? { facetRuntime } : {}) });
   const storedSchema = definition.outputSchema ?? storedProjection(definition.schema);
   const fixed = clone(metadata);
   const freeze = (value: any): void => { if (value && typeof value === 'object') { for (const child of Object.values(value)) freeze(child); Object.freeze(value); } };
@@ -122,6 +143,40 @@ export async function compilePrepared(definition: Definition): Promise<CompiledD
     guides: guides.length ? guides : undefined,
     ...(facets ? { facets: Object.freeze(facets) as typeof facets } : {}),
     fingerprint, schemaShape, outputShape, storedSchema, structuralSchema: storedProjection(storedSchema, true) };
+}
+/** Behavior-relevant engine rules. bgm and display are presentation and stay outside the fingerprint. */
+function describeEngineRules(definition: Definition): Json | undefined {
+  const keys = (path: string) => path.split('.').forEach(part => { if (part !== '*') safeKey(part); });
+  const rules: Record<string, Json> = {};
+  if (definition.round !== undefined) {
+    keys(definition.round);
+    const leaf = unwrap(schemaAt(definition.schema, definition.round.split('.')));
+    if (leaf?._zod?.def?.type !== 'number') fail('ROUND_PATH', '轮次路径必须指向数值字段');
+    rules.round = definition.round;
+  }
+  if (definition.stamps && Object.keys(definition.stamps).length) {
+    for (const [pattern, rule] of Object.entries(definition.stamps)) { keys(pattern); safeKey(rule.field); safeKey(rule.text); }
+    rules.stamps = clone(definition.stamps) as unknown as Json;
+  }
+  if (definition.lists && Object.keys(definition.lists).length) {
+    for (const [pattern, rule] of Object.entries(definition.lists)) {
+      keys(pattern);
+      if (!Number.isInteger(rule.max) || !Number.isInteger(rule.warn) || rule.max < 1 || rule.warn < 0 || rule.warn > rule.max) fail('LIST_RULE', `清单上限无效：${pattern}`);
+    }
+    rules.lists = clone(definition.lists) as unknown as Json;
+  }
+  if (definition.computed && Object.keys(definition.computed).length) {
+    rules.computed = Object.fromEntries(Object.entries(definition.computed).map(([pattern, rule]) => { keys(pattern); return [pattern, { label: rule.label, formula: formulaName(rule.formula) }]; }));
+  }
+  const projection = describeProjection(definition.projection);
+  if (projection !== undefined) rules.projection = projection;
+  if (definition.groups && Object.keys(definition.groups).length) rules.groups = clone(definition.groups) as unknown as Json;
+  if (definition.uniqueHolds?.length) {
+    for (const rule of definition.uniqueHolds) { keys(rule.path); safeKey(rule.flag); }
+    rules.uniqueHolds = clone(definition.uniqueHolds) as unknown as Json;
+  }
+  for (const [name, module] of Object.entries(definition.modules ?? {})) if (module.exclusive !== undefined && !module.exclusive) fail('MODULE_EXCLUSIVE', `互斥组名不能为空：${name}`);
+  return Object.keys(rules).length ? rules : undefined;
 }
 // Input effects are one-way and must never run on already stored output.
 // A transform's output cannot be inferred from JS; use outputSchema for its constraints.
@@ -149,31 +204,42 @@ export function isModuleEnabled(def: CompiledDefinition, state: LogicalState, na
 export function dormant(def: CompiledDefinition, state: LogicalState, parts: string[]): boolean {
   return Object.entries(def.modules ?? {}).some(([name, m]) => !isModuleEnabled(def, state, name) && m.paths.some(p => covered(p, parts)));
 }
-export function numericRule(def: CompiledDefinition, parts: string[]): NumericRule | undefined {
-  const schema = unwrap(schemaAt(def.schema, parts));
-  const d = schema?._zod?.def;
-  let rule: NumericRule | undefined;
-  if (d?.type === 'number') {
-    rule = {};
+function numberRuleFromSchema(schema: any): NumericRule | undefined {
+  const s = unwrap(schema), d = s?._zod?.def;
+  if (!d) return undefined;
+  if (d.type === 'number') {
+    const rule: NumericRule = {};
     for (const check of d.checks ?? []) {
       const c = check._zod?.def;
       if (c?.check === 'greater_than' && c.inclusive) rule.min = Math.max(rule.min ?? -Infinity, c.value);
       if (c?.check === 'less_than' && c.inclusive) rule.max = Math.min(rule.max ?? Infinity, c.value);
       if (c?.check === 'number_format' && String(c.format).includes('int')) rule.integer = true;
     }
+    return rule;
   }
+  if (d.type === 'union' && Array.isArray(d.options)) {
+    const branches = d.options.map((opt: any) => numberRuleFromSchema(opt)).filter((r: NumericRule | undefined): r is NumericRule => Boolean(r));
+    if (branches.length === 1) return branches[0];
+  }
+  return undefined;
+}
+export function numericRule(def: CompiledDefinition, parts: string[]): NumericRule | undefined {
+  let rule = numberRuleFromSchema(schemaAt(def.schema, parts));
   for (const [pattern, extra] of Object.entries(def.numeric ?? {})) if (matches(pattern, parts)) rule = { ...rule, ...extra };
   return rule;
 }
 export function clamp(def: CompiledDefinition, parts: string[], value: unknown, strict: boolean, feedback: Feedback[]): unknown {
-  const rule = numericRule(def, parts);
-  if (!rule || typeof value !== 'number') return value;
+  if (typeof value !== 'number') return value;
   if (!Number.isFinite(value)) fail('INVALID_NUMBER', '数值必须有限', pointer(parts));
-  const next = Math.min(rule.max ?? Infinity, Math.max(rule.min ?? -Infinity, value));
-  if (rule.integer && !Number.isInteger(value)) fail('INTEGER_REQUIRED', '目标需要整数', pointer(parts));
-  if (next !== value) {
+  const clean = value === 0 ? 0 : value;
+  const rule = numericRule(def, parts);
+  if (!rule) return clean;
+  const rawNext = Math.min(rule.max ?? Infinity, Math.max(rule.min ?? -Infinity, clean));
+  const next = rawNext === 0 ? 0 : rawNext;
+  if (rule.integer && !Number.isInteger(clean)) fail('INTEGER_REQUIRED', '目标需要整数', pointer(parts));
+  if (next !== clean) {
     if (strict) fail('BOUND_VIOLATION', '原子操作数值超出上下限', pointer(parts));
-    feedback.push({ level: 'L1', code: 'CLAMP_APPLIED', message: `${value} 调整为 ${next}`, path: pointer(parts) });
+    feedback.push({ level: 'L1', code: 'CLAMP_APPLIED', message: `${clean} 调整为 ${next}`, path: pointer(parts) });
   }
   return next;
 }
@@ -185,9 +251,12 @@ export async function validateStored(def: CompiledDefinition, state: LogicalStat
   const result = await output.safeParseAsync(state.data);
   if (!result.success) {
     const activeIssues = result.error.issues.filter((issue: any) => !dormant(def, state, issue.path.map(String)));
-    if (activeIssues.length) fail('SCHEMA_REJECTED', activeIssues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '));
+    if (activeIssues.length) {
+      const firstPath = Array.isArray(activeIssues[0]?.path) && activeIssues[0].path.length ? pointer(activeIssues[0].path.map(String)) : undefined;
+      fail('SCHEMA_REJECTED', activeIssues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), firstPath);
+    }
   } else if (canonical(result.data) !== canonical(state.data)) fail('STORED_STATE_CHANGED', '状态含未声明字段或需要再次转换的值');
-  if (!structuralOnly) await def.validateState?.(clone(state), clone(context));
+  if (!structuralOnly) { assertUniqueHolds(def, state); await def.validateState?.(clone(state), clone(context)); }
 }
 function normalizeInput(def: CompiledDefinition, state: LogicalState, parts: string[], input: any, strict: boolean, feedback: Feedback[], allowDormant: boolean): any {
   if (input === undefined) return undefined;
@@ -210,6 +279,7 @@ function normalizeInput(def: CompiledDefinition, state: LogicalState, parts: str
 function missingDormant(def: CompiledDefinition, state: LogicalState, parts: string[], input: any): boolean {
   if (input === undefined) return dormant(def, state, parts);
   if (!input || typeof input !== 'object') return false;
+  if (Array.isArray(input)) return input.some((item, i) => missingDormant(def, state, [...parts, String(i)], item));
   const schema = unwrap(schemaAt(def.schema, parts));
   const keys = new Set([...Object.keys(input), ...Object.keys(schema?.shape ?? {})]);
   return [...keys].some(key => missingDormant(def, state, [...parts, key], input[key]));
@@ -220,7 +290,8 @@ export async function parseInput(def: CompiledDefinition, state: LogicalState, p
   const value = normalizeInput(def, state, parts, input, strict, feedback, allowDormant);
   // Avoid running transforms/default functions once in a failed whole-object parse
   // and a second time in a dormant-field fallback.
-  if (value && typeof value === 'object' && !Array.isArray(value) && missingDormant(def, state, parts, value)) {
+  if (value && typeof value === 'object' && missingDormant(def, state, parts, value)) {
+    if (Array.isArray(value)) return Promise.all(value.map((item, i) => parseInput(def, state, [...parts, String(i)], item, strict, feedback, allowDormant)));
     const parsed: any = {};
     const shape = unwrap(schema)?.shape;
     for (const key of new Set([...Object.keys(value), ...Object.keys(shape ?? {})])) {
@@ -236,7 +307,8 @@ export async function parseInput(def: CompiledDefinition, state: LogicalState, p
     const activeIssues = result.error.issues.filter((issue: any) => !dormant(def, state, [...parts, ...issue.path.map(String)]));
     if (activeIssues.length) fail('SCHEMA_REJECTED', activeIssues.map((i: any) => i.message).join('; '), pointer(parts));
     // A module can omit inactive required fields. Parse present active children separately.
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (value && typeof value === 'object') {
+      if (Array.isArray(value)) return Promise.all(value.map((item, i) => parseInput(def, state, [...parts, String(i)], item, strict, feedback, allowDormant)));
       const parsed: any = {};
       const shape = unwrap(schema)?.shape;
       for (const key of new Set([...Object.keys(value), ...Object.keys(shape ?? {})])) {
