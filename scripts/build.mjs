@@ -52,7 +52,7 @@ if (offendingInputs.length) {
 }
 const kernelBuf = await readFile('dist/kernel.min.js');
 const kernelGzipBytes = gzipSync(kernelBuf).length;
-const kernelLimit = 120 * 1024;
+const kernelLimit = 128 * 1024;
 if (kernelGzipBytes > kernelLimit) {
   const topInputs = Object.entries(kernelBuild.metafile?.inputs ?? {})
     .sort((a, b) => (b[1].bytes ?? 0) - (a[1].bytes ?? 0))

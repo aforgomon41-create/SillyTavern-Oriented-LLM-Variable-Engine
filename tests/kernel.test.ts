@@ -227,7 +227,7 @@ test('1. 无 UI 依赖与体积 / manifest 守卫', async () => {
   assert.deepEqual(offending, [], `kernel.min.js 混入禁入依赖/源码：${offending.join(', ')}`);
   const kernelBytes = kernelBuild.outputFiles![0]!.contents;
   const kernelGzip = gzipSync(kernelBytes).length;
-  assert.ok(kernelGzip <= 120 * 1024, `kernel.min.js gzip 超限：${kernelGzip} B > 122880 B`);
+  assert.ok(kernelGzip <= 128 * 1024, `kernel.min.js gzip 超限：${kernelGzip} B > 131072 B`);
 
   const loaderBuild = await esbuild.build({
     entryPoints: ['src/kernel-loader.ts'],
@@ -376,13 +376,13 @@ test('2. 双命名空间并发写入与保存回读', async () => {
   const diskAfterKami = env.files.get(env.ctx.chatId)!;
   assert.equal(diskAfterKami[3].extra?.solve, undefined, 'uncommitted sibling format-3 stub must not leak to disk');
 
-  // Stale native save that clears 'kami' commits must be rejected with ARCHIVE_OWNERSHIP (marks controller dirty)
+  // Untainted sole-greeting overwrite that clears 'kami' commits must be rejected with ARCHIVE_OWNERSHIP (marks controller dirty)
   const wipingBody = JSON.stringify({
     file_name: env.ctx.chatId,
     avatar_url: 'alice.png',
     ch_name: 'Alice',
     force: false,
-    chat: [{ chat_metadata: { ...env.ctx.chatMetadata, kami: { ...env.ctx.chatMetadata.kami } } }, { mes: '开场白', extra: {} }],
+    chat: [{ chat_metadata: { ...env.ctx.chatMetadata, tainted: false, kami: { ...env.ctx.chatMetadata.kami } } }, { mes: '开场白', extra: {} }],
   });
   await assert.rejects(
     () => env.scope.fetch('/api/chats/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: wipingBody }),

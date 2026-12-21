@@ -136,6 +136,7 @@ export class SillyTavernController {
     this.toastWarnings = options.toastWarnings ?? (this.namespace === 'solve');
     this.adapter = new SillyTavern119Adapter(context, fetcher, browserWriteLock, this.performance, this.history, { storageKey: this.storageKey, blockTags: this.blockTags });
     this.adapter.onNotice = (code, message) => this.record(code, message, 'warning');
+    this.adapter.onDegraded = (_code, message) => { if (!this.disposed) this.markDirty(message); };
     if (options.cache) this.cache = options.cache;
     else if (options.cache !== false && typeof indexedDB !== 'undefined') { this.cache = new IndexedDbCache(indexedDB, 'solve-cache-v05', {}, this.namespace); this.ownsCache = true; }
   }
@@ -629,10 +630,31 @@ export class SillyTavernController {
     const formatter = this.context().messageFormatter;
     if (formatter && this.blockTags !== false) this.disposers.push(hideOperationBlocks(formatter, () => !this.disposed, this.blockTags));
   }
+  private async resetToEmptyArchive(userRetry?: Action): Promise<void> {
+    const key = this.storageKey;
+    const ctx = this.context();
+    if (ctx.chatMetadata && Object.hasOwn(ctx.chatMetadata, key)) delete ctx.chatMetadata[key];
+    if (ctx.chatMetadata?.variables && Object.hasOwn(ctx.chatMetadata.variables, key)) delete ctx.chatMetadata.variables[key];
+    const synthetic: import('../types.js').Binding = { chatId: this.chatId, messageId: 'pending-greeting', swipeId: '0' };
+    const created = await createArchive(this.core, synthetic);
+    this.runtime.invalidate();
+    this.runtime = this.createRuntime(created.archive, created.headId);
+    await this.runtime.ready();
+    this.assertBound();
+    this.nativeHistoryChanged = false;
+    this.adapter.resetBaseline(null);
+    this.readyState = true;
+    this.reason = '';
+    this.record('HISTORY_RESET', '已清空失效归档，将在下次写入时重新初始化');
+    if (userRetry && this.lastAssistantIndex() >= 0) {
+      await this.submitUserInternal(userRetry).catch(() => undefined);
+    }
+  }
   private runDeleted(): Promise<void> {
     const key = this.storageKey;
     return this.enqueue(async () => {
       this.operator?.abort(); this.adapter.invalidate(); this.nativeHistoryChanged = true;
+      this.adapter.markDeletion();
       const gap = preserveOrphanAncestors(this.runtime.archive, this.context().chat, key);
       let userRetry: Action | undefined;
       if ((this.runtime.pendingCount || this.pendingImportError) && this.mode() === 'in-band') {
@@ -650,7 +672,12 @@ export class SillyTavernController {
         this.markDirty('删除后仍有待保存草稿，请先处理草稿，再重新检查历史'); return;
       }
       try {
-        const archive = this.adapter.loadMemory(); if (!archive) fail('BROKEN_HISTORY', '当前聊天缺少归档');
+        const ctx = this.context();
+        const archive = ctx.chat.length ? this.adapter.loadMemory() : undefined;
+        if (!archive || !Object.keys(archive.commits).length) {
+          await this.resetToEmptyArchive(userRetry);
+          return;
+        }
         if (gap) {
           const firstSurviving = this.context().chat.findIndex(m => !m.is_user && !m.is_system && m.extra?.[key]?.headId);
           if (firstSurviving >= 0) {
@@ -731,11 +758,22 @@ export class SillyTavernController {
     let initialText = candidate.mes;
     return this.enqueue(() => this.processMessageInternal(index, binding, initialText));
   }
+  private async ensureAnchoredArchive(binding: import('../types.js').Binding, expectedHead?: string): Promise<void> {
+    if (expectedHead !== undefined) return;
+    const syntheticHead = this.runtime.archive.heads[headKey({ messageId: 'pending-greeting', swipeId: '0' })];
+    if (!syntheticHead || Object.keys(this.runtime.archive.commits).length !== 1) return;
+    const created = await createArchive(this.core, binding);
+    this.runtime.invalidate();
+    this.runtime = this.createRuntime(created.archive, created.headId);
+    await this.runtime.ready();
+    this.assertBound();
+  }
   private async processMessageInternal(index: number, binding = this.adapter.binding(index), initialText?: string): Promise<Commit | undefined> {
     this.assertReady(); if (this.pendingImportError) fail('PENDING_CONFLICT', this.pendingImportError); this.adapter.assertCurrent(binding);
     const message = this.context().chat[index];
     if (!message || message.is_user || message.is_system) return undefined;
     if (this.blockTags === false && this.mode() === 'in-band') return undefined;
+    await this.ensureAnchoredArchive(binding);
     const tags = this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags;
     let text = message.mes;
     // Another extension may rewrite the reply right after it arrives (formatting, tables…): process what is there now.
@@ -996,6 +1034,7 @@ export class SillyTavernController {
   }
   private async submitUserInternal(input: Action, index = this.lastAssistantIndex(), binding = this.adapter.binding(index), expectedHead?: string): Promise<Commit> {
     this.assertReady(); if (this.pendingImportError) fail('PENDING_CONFLICT', this.pendingImportError); this.adapter.assertCurrent(binding);
+    await this.ensureAnchoredArchive(binding, expectedHead);
     this.findParent(this.context().chat.length);
     const message = this.context().chat.find(m => m.extra?.[this.storageKey]?.messageId === binding.messageId)!;
     const head = await this.adapter.selectedHead(binding);
