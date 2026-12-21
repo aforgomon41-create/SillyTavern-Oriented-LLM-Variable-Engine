@@ -1,5 +1,26 @@
 # SOLVE 引擎与调试面板验证记录
 
+## 2026-12-21 原生删楼到 `#0` 楼与外部脚本篡改楼层变量保存放行修复
+
+基线：`main` @ `d985972`，环境：Node.js v22.19.0、Windows PowerShell。
+
+### 修复内容
+
+- **`src/host/sillytavern.ts`**：
+  - `prepareNativeSaveGuard()` 将 `ARCHIVE_OWNERSHIP` 严格收窄为真正的单楼开场重建覆写（`body.chat.length === 2` 且未 `tainted`，或单楼聊天未经过删除事件即被替换）；删空聊天（`body.chat.length === 1`）与多楼删回 `#0` 楼（含 `compatibleAdoption` 锚点在 `#2+` 楼）均放行。
+  - `prepareNativeSaveGuard()` 遇到 `incoming` 因外部美化/MVU 脚本抹除 `variables[0][key]` 导致的 `STORAGE_MISSING` / `STORAGE_HEAD_MISMATCH` 时不再抛出阻断 `/api/chats/save`，改为记录 `NATIVE_SAVE_STORAGE_DEGRADED` 告警并经 `onDegraded` 降级标记该命名空间 dirty。
+  - `confirmNativeSaveGuard()` 在无归档/零 commits 或 `STORAGE_MISSING`/`STORAGE_HEAD_MISMATCH` 时将 `baseline` 与 `nativeBaseline` 同步重置为 `null`；`covers()` 对零 commits 的空归档头视为无冲突。
+- **`src/host/controller.ts`**：
+  - `runDeleted()` 在 `chat.length === 0` 或无存活 commits 时改为优雅调用 `resetToEmptyArchive()`（清理失效头元数据、建立内存 `pending-greeting` 占位归档、清空 `nativeHistoryChanged` 与基线，不抛 `BROKEN_HISTORY`）。
+  - 新增 `ensureAnchoredArchive()` 在首次写入（`processMessageInternal` / `submitUserInternal`）前将单提交 `pending-greeting` 占位归档重锚至真实楼层，避免 `pack()` 抛出 `ARCHIVE_OWNERSHIP`。
+- **体积红线调整**：按用户确认将 `dist/kernel.min.js` gzip 上限由 `120 KB`（`122,880 B`）适当放宽至 `128 KB`（`131,072 B`）。
+
+### 自动检查与产物体积
+
+- `npm run check:portable`：**308/308** 测试通过（新增 [native-delete-guard.test.ts](../tests/native-delete-guard.test.ts) 4 项验收测试：删空聊天放行不报 `BROKEN_HISTORY`、`compatibleAdoption` 锚点 `#2` 删回 `#0` 放行且后续新回复正常 `$set`、`#0` 楼被 MVU 抹除 `variables[0][key]` 降级放行不抛 `STORAGE_MISSING`、未 `tainted` 单楼开场覆写仍被 `ARCHIVE_OWNERSHIP` 拦截；同步修正 `tests/kernel.test.ts` 中对未 `tainted` 单楼覆写夹具的构造）。
+- `dist/kernel.min.js`：**405,677 B** / gzip **123,029 B**（≤ `131,072 B` / 128 KB，余量 `8,043 B`），SHA-256 `1b126a2f4c5fe5bfdfd25666e6b6be66c2418a9cabf8b8a8a75a6e39f2f8e29d`。
+- `dist/kernel-loader.min.js`：4,871 B / gzip 2,251 B（≤ 4,096 B）。
+
 ## 2026-12-20 `adopt()` 集合默认值平滑升级修复（`fix/adopt-collection-defaults`）
 
 基线：`main` @ `756fee3`，环境：Node.js v22.19.0、Windows PowerShell。

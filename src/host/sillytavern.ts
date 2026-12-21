@@ -10,6 +10,7 @@ import { compactPointers, expandPointers } from './storage-pointers.js';
 import { engineRequest } from './fetch-origin.js';
 import { DEFAULT_BLOCK_TAGS, operationsMatchCommit, type NamespaceBlockTags } from '../parser.js';
 import { assertDefinitionSnapshotUnchanged } from '../definition-snapshot.js';
+import { describeError } from '../diagnostics.js';
 import type { CompactStorage } from './storage.js';
 
 export const kernelWriteLockKey = (fileName: string): string => `solve-kernel:${fileName}`;
@@ -144,7 +145,7 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
 }
 /** Why writing `next` would lose something in `disk` (a record it lacks or holds differently, another opening or structure); undefined when nothing is lost. */
 function covers(next: Archive | undefined, disk: Archive | undefined, ours: ReadonlySet<string> = new Set(), changedHeads?: ReadonlySet<string>): string | undefined {
-  if (!disk) return undefined;
+  if (!disk || !Object.keys(disk.commits).length) return undefined;
   if (!next || next.sessionId !== disk.sessionId || next.definitionHash !== disk.definitionHash
     || canonical(next.authoring ?? null) !== canonical(disk.authoring ?? null)
     || Object.entries(disk.geneses).some(([gid, g]) => canonical(next.geneses[gid] ?? null) !== canonical(g))) return '聊天的开局或结构不同';
@@ -159,12 +160,20 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   private generation = id('generation');
   private baseline?: string | null;
   private nativeBaseline?: string | null;
+  private deletionSeen = false;
   readonly storageKey: string;
   readonly blockTags: NamespaceBlockTags | false;
   /** Told when a save went ahead although the disk had changed since the last known state (nothing on disk was lost). */
   onNotice?: (code: string, message: string) => void;
+  /** Told when a native save was allowed through in degraded mode because floor storage was missing/corrupted. */
+  onDegraded?: (code: string, message: string) => void;
   /** Commits this page has sent to disk (even if the save was not confirmed). */
   private written = new Set<string>();
+  markDeletion(): void { this.deletionSeen = true; }
+  resetBaseline(value: string | null | undefined = undefined): void {
+    this.baseline = value;
+    this.nativeBaseline = value;
+  }
   constructor(private context: () => HostContext, private fetcher: typeof fetch = fetch,
     private lock: <T>(name: string, fn: () => Promise<T>) => Promise<T> = async (_name, fn) => fn(), readonly performance = new PerformanceTrace(),
     private history = new VerifiedHistory({}, performance), adapterOptions: AdapterOptions = {}) {
@@ -253,12 +262,41 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (body.file_name !== address.file_name || body.avatar_url !== address.avatar_url) return;
     if (!Array.isArray(body.chat) || !body.chat.length) return;
     const key = this.storageKey;
-    const incoming = archiveFromChat(body.chat[0].chat_metadata ?? {}, body.chat.slice(1), key);
-    const incomingHash = incoming ? await hash(incoming) : null;
-    const archive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key) : undefined;
-    const remoteHash = archive ? await hash(archive) : null;
+    let incoming: Archive | undefined;
+    try {
+      incoming = archiveFromChat(body.chat[0].chat_metadata ?? {}, body.chat.slice(1), key);
+    } catch (error) {
+      const e = describeError(error);
+      if (e.code === 'STORAGE_MISSING' || e.code === 'STORAGE_HEAD_MISMATCH') {
+        const msg = `原生保存中 ${key} 楼层变量缺失或不一致（可能被外部脚本改写），已降级放行保存：${e.message}`;
+        this.onNotice?.('NATIVE_SAVE_STORAGE_DEGRADED', msg);
+        this.onDegraded?.(e.code, msg);
+        return;
+      }
+      throw error;
+    }
+    const incomingHash = incoming && Object.keys(incoming.commits).length ? await hash(incoming) : null;
+    let archive: Archive | undefined;
+    try {
+      archive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key) : undefined;
+    } catch (error) {
+      const e = describeError(error);
+      if (e.code === 'STORAGE_MISSING' || e.code === 'STORAGE_HEAD_MISMATCH' || e.code === 'ARCHIVE_INVALID') {
+        const msg = `磁盘上的 ${key} 存储记录不完整，已降级放行原生保存：${e.message}`;
+        this.onNotice?.('REMOTE_STORAGE_DEGRADED', msg);
+        this.onDegraded?.(e.code, msg);
+        return;
+      }
+      throw error;
+    }
+    const remoteHash = archive && Object.keys(archive.commits).length ? await hash(archive) : null;
     if (this.nativeBaseline === undefined) this.nativeBaseline = remoteHash;
-    if (archive && Object.keys(archive.commits).length && !Object.keys(incoming?.commits ?? {}).length)
+    // Only reject unintended sole-greeting replacement (untainted, or a single-message chat replaced without deletion).
+    // Empty saves (length === 1) and multi-message chats trimmed down to #0 by user deletion must pass through.
+    const untainted = body.chat[0]?.chat_metadata?.tainted !== true;
+    const replacingSoleGreeting = body.chat.length === 2
+      && (untainted || (remote?.length === 2 && !this.deletionSeen));
+    if (replacingSoleGreeting && archive && Object.keys(archive.commits).length && !Object.keys(incoming?.commits ?? {}).length)
       fail('ARCHIVE_OWNERSHIP', `原生重新创建开场消息将丢失全部 ${key} 历史，已阻止保存；请重载聊天，或另开新聊天修改开场`);
     if (remoteHash !== this.nativeBaseline && incomingHash !== remoteHash) {
       const conflict = covers(incoming, archive, this.written);
@@ -268,17 +306,24 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         this.onNotice?.('REMOTE_REBASED', `磁盘上的 ${key} 历史和上次记下的不同，但其中每条记录酒馆这次保存的内容里都有，照常保存`);
       }
     }
-    await assertDefinitionSnapshotUnchanged(archive, incoming);
+    if (!(body.chat.length === 1 && !incoming)) await assertDefinitionSnapshotUnchanged(archive, incoming);
   }
   /** Advance baselines after a native save completes and the disk file has been read back. */
   async confirmNativeSaveGuard(saved: ChatFile | undefined): Promise<void> {
     try {
       const verified = saved ? archiveFromChat(saved[0].chat_metadata ?? {}, saved.slice(1) as HostMessage[], this.storageKey) : undefined;
-      const verifiedHash = verified ? await hash(verified) : null;
+      const verifiedHash = verified && Object.keys(verified.commits).length ? await hash(verified) : null;
       this.baseline = verifiedHash;
       this.nativeBaseline = verifiedHash;
-    } catch {
-      // Leave baseline/nativeBaseline unchanged until disk state can be verified cleanly.
+      this.deletionSeen = false;
+    } catch (error) {
+      const code = describeError(error).code;
+      if (code === 'STORAGE_MISSING' || code === 'STORAGE_HEAD_MISMATCH') {
+        this.baseline = null;
+        this.nativeBaseline = null;
+        this.deletionSeen = false;
+      }
+      // Leave baseline/nativeBaseline unchanged on transient/unknown verification failures.
     }
   }
   /** Native edits/deletions use the same lock and lightweight alignment as SOLVE commits. */
@@ -448,6 +493,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         if (canonical(variableViews(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[], key)) !== canonical(views)) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
       }
       this.baseline = draftHash;
+      this.deletionSeen = false;
       this.assertCurrent(draft.binding);
       const ctx = this.ctx();
       expandPointers(chat.slice(1) as HostMessage[], key);

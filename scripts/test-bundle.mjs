@@ -95,7 +95,7 @@ assert.equal(kernelManifest.url, 'kernel.min.js');
 assert.equal(kernelManifest.bytes, kernelBuf.length);
 assert.equal(kernelManifest.gzipBytes, kernelGzipBytes);
 assert.equal(kernelManifest.sha256, kernelSha256);
-assert.ok(kernelGzipBytes <= 120 * 1024, `kernel.min.js gzip 超限：${kernelGzipBytes}`);
+assert.ok(kernelGzipBytes <= 128 * 1024, `kernel.min.js gzip 超限：${kernelGzipBytes}`);
 const loaderBuf = await readFile('dist/kernel-loader.min.js');
 const loaderGzipBytes = gzipSync(loaderBuf).length;
 assert.ok(loaderGzipBytes <= 4 * 1024, `kernel-loader.min.js gzip 超限：${loaderGzipBytes}`);

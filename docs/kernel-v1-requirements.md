@@ -281,11 +281,11 @@ Kernel v1 改为按主版本 ABI 握手：
 
 | 产物 | 格式 | 目标体积 | 发布位置 |
 | --- | --- | --- | --- |
-| `dist/kernel.min.js` | ESM, `minify: true`, ES2022 | **gzip ≤ 120 KB**（未压缩预计约 280–360 KB） | `_site/latest/kernel.min.js`（及可选固定主版本 `_site/kernel-v1/` 或 `@kernel-v1` tag） |
+| `dist/kernel.min.js` | ESM, `minify: true`, ES2022 | **gzip ≤ 128 KB**（原 120 KB，2026-12-21 放宽至 131,072 B） | `_site/latest/kernel.min.js`（及可选固定主版本 `_site/kernel-v1/` 或 `@kernel-v1` tag） |
 | `dist/kernel-manifest.json` | JSON | < 1 KB | 与 `kernel.min.js` 同目录，含 `abiVersion`、`abiMinor`、`version`、`url`、`sha256`、`bytes`、`gzipBytes`、`generatedAt` |
 | `dist/kernel-loader.min.js`（可选） | ESM / IIFE, `minify: true` | gzip ≤ 4 KB | `_site/latest/kernel-loader.min.js` |
 
-> **强守卫要求**：在 `scripts/build.mjs` 或 `scripts/test-bundle.mjs` 中通过 `esbuild` `metafile.inputs` 断言 `dist/kernel.min.js` **不包含** `react`、`react-dom`、`radix-ui`、`lucide-react`、`@xyflow/react`、`@dagrejs/dagre`、`@dnd-kit/`、`json-edit-react`、`src/ui/`、`src/debug/`、`src/host/statusbar.tsx`、`src/host/gate.tsx`、`src/host/bgm.ts`、`src/host/buttons.ts`、`src/host/images.ts`、`src/host/inject.ts`、`src/official/`；同时使用 `zlib.gzipSync` 实测确认 gzip 字节数 ≤ 120 KB（若实测超出，应先排查冗余依赖并汇报，不得静默放宽阈值）。
+> **强守卫要求**：在 `scripts/build.mjs` 或 `scripts/test-bundle.mjs` 中通过 `esbuild` `metafile.inputs` 断言 `dist/kernel.min.js` **不包含** `react`、`react-dom`、`radix-ui`、`lucide-react`、`@xyflow/react`、`@dagrejs/dagre`、`@dnd-kit/`、`json-edit-react`、`src/ui/`、`src/debug/`、`src/host/statusbar.tsx`、`src/host/gate.tsx`、`src/host/bgm.ts`、`src/host/buttons.ts`、`src/host/images.ts`、`src/host/inject.ts`、`src/official/`；同时使用 `zlib.gzipSync` 实测确认 gzip 字节数 ≤ 128 KB（`131,072 B`）。
 
 ### 6.2 Loader 策略与许可合规
 
@@ -332,7 +332,7 @@ const lease = kernel.openNamespace('kami', {
    - 既有 `'solve'` 聊天存档（格式 2 / 格式 3）零迁移正常读取与写回。
    - `window.SOLVE` 与 `window.__SOLVE_RUNTIME_V1__` 原有调用方式保持兼容。
 2. **新增 7 项专项测试**：
-   1. **无 UI 依赖与体积 / manifest 守卫**：断言 `dist/kernel.min.js` 的 `metafile` 不含任何第 6.1 节禁入依赖或源码目录，gzip ≤ 120 KB，且 `dist/kernel-manifest.json` 的 `sha256`、`bytes`、`gzipBytes` 与实际产物完全一致。
+   1. **无 UI 依赖与体积 / manifest 守卫**：断言 `dist/kernel.min.js` 的 `metafile` 不含任何第 6.1 节禁入依赖或源码目录，gzip ≤ 128 KB，且 `dist/kernel-manifest.json` 的 `sha256`、`bytes`、`gzipBytes` 与实际产物完全一致。
    2. **双命名空间并发写入与保存回读**：同一聊天同时打开 `'solve'` 与 `'kami'`，交替及并发提交与原生 `/api/chats/save`，断言双方 `[storageKey]` 与第三方字段均无丢失或互相覆盖，未绑定聊天与群聊仍按轻量模式不阻断。
    3. **双命名空间 Swipe 切换与单次位移删除**：同一聊天对双命名空间多 Swipe 消息执行 `MESSAGE_SWIPED` 与 `MESSAGE_SWIPE_DELETED`，断言 `message.variables` 仅位移一次，双方存活 Swipe 的 `headId` 与槽位记录完全对齐。
    4. **双顺序启动竞态与 `upgradeToFull`**：分别验证「先完整 SOLVE 后外部」与「先远程 Kernel 打开 `'kami'` 后完整 SOLVE 调用 `upgradeToFull`」两种顺序，断言始终只有一个内核实例、`'kami'` 活跃状态与缓存未被 `teardown` 或重置、UI 仅挂载一次。

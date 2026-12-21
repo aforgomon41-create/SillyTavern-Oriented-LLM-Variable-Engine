@@ -11,7 +11,7 @@
 | 操作指南 | 宏与 API 读取、状态条件筛选、全局与模块指南、世界书 when 表达式 |
 | 历史与保存 | JSON Patch、不可变旧修订、同楼累计变更、回复分支、恢复与重放、失败草稿与重试 |
 | 酒馆接入 | SillyTavern 1.18+ / 1.19.x 单角色聊天、按角色绑定或 `scope: 'all-chats'`、框架检测与避让、轻量原生保存对齐、无感历史自愈与平滑升级 |
-| 微内核与多命名空间 | SOLVE Kernel v1（`dist/kernel.min.js`，gzip ≤ 120 KB）与 Layer 1A 拆分、ABI v1 握手、`openNamespace` / `upgradeToFull`、四条并发红线（联合保存护栏、Swipe 单次位移、拦截/等待/隐藏按策略聚合、IndexedDB 命名空间隔离） |
+| 微内核与多命名空间 | SOLVE Kernel v1（`dist/kernel.min.js`，gzip ≤ 128 KB）与 Layer 1A 拆分、ABI v1 握手、`openNamespace` / `upgradeToFull`、四条并发红线（联合保存护栏、Swipe 单次位移、拦截/等待/隐藏按策略聚合、IndexedDB 命名空间隔离） |
 | 调试与分发 | 状态、操作、历史、上下文和诊断工作区，原生扩展、动态导入、卡内单文件、无头 Kernel v1 与参考 Loader |
 
 作者接入说明覆盖最小定义、原子购买、多文件和世界书示例。当前调用约定与保存结构分别集中在接口和存储文档中。[作者接入](authoring.md) · [调试与恢复 API](debug-api.md) · [存储格式](storage-format.md)
@@ -27,7 +27,7 @@
 
 ## 验证范围
 
-自动检查已扩展到 **304 项**（含 `0.9.0-preview.1` 基线 **291 项**既有测试、**7 项** Kernel v1 专项测试及 **6 项** `adopt` 集合默认值平滑升级回归测试；`kernel.min.js` 实测 402,989 B / gzip 122,309 B，`kernel-loader.min.js` 实测 4,871 B / gzip 2,251 B）。协作基线提交前执行类型检查、全部 Node 回归、全部载体与 Kernel 构建、构建包运行和安装包校验，具体结果记录在验证文档中。[验证记录](verification.md)
+自动检查已扩展到 **308 项**（含 `0.9.0-preview.1` 基线 **291 项**既有测试、**7 项** Kernel v1 专项测试、**6 项** `adopt` 集合默认值平滑升级回归测试及 **4 项**删楼到 `#0`/外部脚本损毁楼层变量保存放行回归测试；`kernel.min.js` 实测 405,677 B / gzip 123,029 B，`kernel-loader.min.js` 实测 4,871 B / gzip 2,251 B）。协作基线提交前执行类型检查、全部 Node 回归、全部载体与 Kernel 构建、构建包运行和安装包校验，具体结果记录在验证文档中。[验证记录](verification.md)
 
 当前开发版的实机记录来自 2026-10-28，环境为独立 SillyTavern 1.19.0、Edge 156 和构造的状态及回复。已覆盖作者入口与指南回调、固定世界书恢复、千楼与五千楼提交、保存回读、刷新、缓存损坏回退及载体接管。真实模型连接的历史记录属于 0.8.x 版本。
 
