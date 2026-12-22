@@ -140,7 +140,7 @@ npm run test:release
 
 | 目的 | 入口 |
 | --- | --- |
-| 参与开发、分工和合并 | [协作指南](CONTRIBUTING.md) |
+| 参与开发、Agent 固定分支和合并 | [协作指南](CONTRIBUTING.md) |
 | 编写角色定义、世界书和条件指南 | [作者接入](docs/authoring.md) |
 | 官方数据结构与结构描述格式 | [官方数据结构](docs/official-structure.md) |
 | 设计、接口、验收和交付文档 | [文档目录](docs/README.md) |

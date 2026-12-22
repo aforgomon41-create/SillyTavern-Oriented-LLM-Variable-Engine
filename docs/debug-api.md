@@ -88,6 +88,20 @@ await backend.submit(batch, {expectedHead: candidate.baseHeadId});
 
 `submit(batch,{index,actionId,authorInputs,expectedHead})` 默认操作最后一条角色消息；`setModule(name,enabled,{index,actionId})` 切换模块。相同动作的重试复用 actionId，不同点击使用不同编号。
 
+普通操作可以分字段新建记录。假设 `narrative.threads` 是字典，每条记录的进度默认为 0，其他必填字段也有默认值，下面两条操作会新建暗线并将进度推进到 1。
+
+```js
+const saved = await backend.submit([
+  { $set: { 'narrative.threads.audit.title': '旧校舍追查' } },
+  { $inc: { 'narrative.threads.audit.progress': '+1' } }
+]);
+console.log(saved.feedback);
+```
+
+普通 `$set` 会按定义补建缺失的对象和字典。缺少必填值时仍会拒绝，也不会自动创建实体或扩展数组。普通数值字段可以接受十进制数字字符串，仍按原有范围和单次变化限制处理。字符串字段保留前导零。`$group` 仍严格校验，失败时整组撤回。
+
+提交成功时仍可能有个别操作被拒绝。返回值的 `feedback` 包含同一回复累计的反馈，`L3` 表示操作失败，`PARENT_CREATED` 和 `NUMBER_NORMALIZED` 分别表示补建了父对象和转换了数字字符串。需要确认最终值时可再调用 `backend.getValue('narrative.threads.audit.progress')`。
+
 ## 历史与恢复
 
 | 方法 | 行为 |

@@ -258,9 +258,24 @@ export async function validateStored(def: CompiledDefinition, state: LogicalStat
   } else if (canonical(result.data) !== canonical(state.data)) fail('STORED_STATE_CHANGED', '状态含未声明字段或需要再次转换的值');
   if (!structuralOnly) { assertUniqueHolds(def, state); await def.validateState?.(clone(state), clone(context)); }
 }
+/** Only unambiguous numeric inputs. Leave custom transforms, unions and string IDs alone. */
+export function numericInput(def: CompiledDefinition, parts: string[], value: unknown, feedback: Feedback[]): unknown {
+  if (typeof value !== 'string') return value;
+  const text = value.trim();
+  if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(text)) return value;
+  const n = Number(text);
+  if (!Number.isFinite(n) || (Number.isInteger(n) && !Number.isSafeInteger(n)) || (n === 0 && /[1-9]/u.test(text.split(/[eE]/u)[0]!))) return value;
+  let schema = schemaAt(def.schema, parts);
+  while (['optional', 'nullable', 'default', 'prefault', 'readonly'].includes(schema?._zod?.def?.type)) schema = schema._zod.def.innerType;
+  if (schema?._zod?.def?.type !== 'number' || schema._zod.def.coerce) return value;
+  feedback.push({ level: 'L1', code: 'NUMBER_NORMALIZED', message: '按数值字段解析数字字符串', path: pointer(parts) });
+  return n;
+}
+
 function normalizeInput(def: CompiledDefinition, state: LogicalState, parts: string[], input: any, strict: boolean, feedback: Feedback[], allowDormant: boolean): any {
   if (input === undefined) return undefined;
   if (!allowDormant && dormant(def, state, parts)) fail('MODULE_DORMANT', '操作中包含休眠字段', pointer(parts));
+  if (!strict && !allowDormant && typeof input === 'string') input = numericInput(def, parts, input, feedback);
   if (typeof input === 'number') return clamp(def, parts, input, strict, feedback);
   if (!input || typeof input !== 'object') return input;
   const schema = unwrap(schemaAt(def.schema, parts));
