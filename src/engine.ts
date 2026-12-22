@@ -1,6 +1,6 @@
 import { at, assertJson, canonical, clone, covered, expand, fail, matches, merge, pointer, safeKey, SolveError, write } from './json.js';
 import { EntityGraph } from './entities.js';
-import { clamp, dormant, initialState, isModuleEnabled, numericRule, parseInput, schemaAt, unwrap, validateStored } from './schema.js';
+import { clamp, dormant, initialState, isModuleEnabled, numericInput, numericRule, parseInput, schemaAt, unwrap, validateStored } from './schema.js';
 import type { Batch, CompiledDefinition, ExecutionContext, ExecutionResult, Feedback, LogicalState, SettingsPatch } from './types.js';
 import { applySettings, assertListCaps, isRoundPath, limitDelta, moveUniqueHolds, stampValue, switchExclusive } from './features.js';
 
@@ -391,9 +391,33 @@ class Runner {
       write(state.data, parts, null, true); return;
     }
     const old = at(state.data, parts, s.op !== '$set');
-    if (s.op === '$set') { await this.patchSet(state, parts, this.value(s.value, state, graph), strict, notes); return; }
+    if (s.op === '$set') {
+      const value = this.value(s.value, state, graph);
+      if (!strict && old === undefined && parts.length > 1 && at(state.data, parts.slice(0, -1), false) === undefined) {
+        // Build a missing ordinary record through its own schema so sibling defaults and required
+        // fields still apply. Never invent an entity, an array element or a branch of a union.
+        if (parts.length > 128) fail('DEPTH_LIMIT', '变量路径超过嵌套上限');
+        const first = parts.findIndex((_, i) => at(state.data, parts.slice(0, i + 1), false) === undefined);
+        const base = parts.slice(0, first + 1);
+        for (let i = first; i < parts.length - 1; i++) {
+          const path = parts.slice(0, i + 1);
+          const kind = unwrap(schemaAt(this.def.schema, path))?._zod?.def?.type;
+          if ((kind !== 'object' && kind !== 'record') || graph.container(path) || graph.container(path.slice(0, -1))
+            || this.def.entities?.some(spec => spec.singletonId && matches(spec.path, path))) {
+            fail('PATH_NOT_FOUND', '无法自动补建目标父路径', pointer(path));
+          }
+        }
+        const nested = parts.slice(first + 1).reduceRight<unknown>((child, key) => ({ [key]: child }), value);
+        await this.patchSet(state, base, nested, strict, notes);
+        notes.push({ level: 'L1', code: 'PARENT_CREATED', message: '已按字段定义补建缺失的父对象', path: pointer(base) });
+        return;
+      }
+      await this.patchSet(state, parts, value, strict, notes);
+      return;
+    }
     if (s.op === '$inc') {
-      const amount = number(this.value(s.value, state, graph));
+      const raw = this.value(s.value, state, graph);
+      const amount = number(strict ? raw : numericInput(this.def, parts, raw, notes));
       const limited = limitDelta(this.def, state, parts, number(old), number(old) + amount, strict, notes);
       const next = clamp(this.def, parts, limited, strict, notes);
       write(state.data, parts, next);
