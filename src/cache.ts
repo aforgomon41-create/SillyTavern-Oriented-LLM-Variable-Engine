@@ -174,6 +174,13 @@ export class IndexedDbCache {
     if (Array.isArray(value) && !value.length) { await this.single('pending', 'readwrite', s => s.delete(key)); return; }
     await this.reclaimAndRetry(async () => { await this.single('pending', 'readwrite', s => s.put(value, key)); });
   }
+  async savePendingForChat(sessionId: string, chatId: string, drafts: unknown[]): Promise<void> {
+    const existing = await this.loadPending<unknown[]>(sessionId);
+    const foreign = Array.isArray(existing)
+      ? existing.filter((entry: any) => entry && typeof entry === 'object' && typeof entry.binding?.chatId === 'string' && entry.binding.chatId !== chatId)
+      : [];
+    await this.savePending(sessionId, [...foreign, ...drafts]);
+  }
   async loadPending<T>(sessionId: string): Promise<T | undefined> { return this.single('pending', 'readonly', s => s.get(this.pendingKey(sessionId))); }
   async getStats(): Promise<CacheStats> {
     return this.transaction(['snapshotMetadata', 'pending'], 'readonly', async tx => {

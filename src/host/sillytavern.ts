@@ -125,13 +125,19 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
     }
     if (storage && !message.is_user && !message.is_system) {
       const selected = message.swipe_id ?? 0;
-      const count = Math.max(message.swipes?.length ?? 1, message.swipe_info?.length ?? 0, selected + 1);
+      const count = Math.max(message.swipes?.length ?? 1, message.swipe_info?.length ?? 0, message.variables?.length ?? 0, selected + 1);
       for (let index = 0; index < count; index++) {
         const floor = message.variables?.[index]?.[storageKey];
         const saved: SwipeArchive | undefined = index === selected ? message.extra?.[storageKey] : message.swipe_info?.[index]?.extra?.[storageKey];
         if (!saved?.headId || saved.nativeIndex !== index) continue;
-        if (floor?.version !== storage.version) fail('STORAGE_MISSING', '楼层正式记录缺少或已丢失，无法从读取副本恢复');
-        if ((floor.version === 3 ? readToken(floor.commit?.id) : floor.commit?.id) !== saved.headId || !saved.messageId || !saved.swipeId) fail('STORAGE_HEAD_MISMATCH', '楼层正式记录与回复指针不一致');
+        if (floor?.version !== storage.version) {
+          if (index !== selected) continue;
+          fail('STORAGE_MISSING', '楼层正式记录缺少或已丢失，无法从读取副本恢复');
+        }
+        if ((floor.version === 3 ? readToken(floor.commit?.id) : floor.commit?.id) !== saved.headId || !saved.messageId || !saved.swipeId) {
+          if (index !== selected) continue;
+          fail('STORAGE_HEAD_MISMATCH', '楼层正式记录与回复指针不一致');
+        }
         for (const commit of readFloor(floor, { messageId: saved.messageId, swipeId: saved.swipeId }, storage)) {
           if (archive.commits[commit.id] && canonical(archive.commits[commit.id]) !== canonical(commit)) fail('COMMIT_COLLISION', '同一提交ID存在不同内容');
           archive.commits[commit.id] = commit;
@@ -424,9 +430,19 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       // Copy only this namespace into swipe_info[currentIndex].extra so sibling namespaces and foreign fields stay intact.
       message.swipe_info[currentIndex]!.extra = { ...message.swipe_info[currentIndex]!.extra };
       if (message.extra[key] !== undefined) message.swipe_info[currentIndex]!.extra![key] = clone(message.extra[key]);
+      const seenSwipes = new Set<string>();
+      if (current.swipeId) seenSwipes.add(current.swipeId);
       for (let i = 0; i < message.swipe_info.length; i++) if (i !== currentIndex) {
         const info = message.swipe_info[i]!;
-        if (info?.extra?.[key]) saveSwipe(info.extra, info.extra[key].messageId ?? fallbackMessageId, info.extra[key].swipeId, i);
+        const other = info?.extra?.[key];
+        if (other) {
+          if (!other.swipeId || seenSwipes.has(other.swipeId)) {
+            delete info.extra![key];
+            continue;
+          }
+          seenSwipes.add(other.swipeId);
+          saveSwipe(info.extra!, other.messageId ?? fallbackMessageId, other.swipeId, i);
+        }
       }
     }
     preserveOrphanAncestors(archive, messages, key);
@@ -465,7 +481,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         this.onNotice?.('REMOTE_REBASED', `磁盘上的 ${key} 历史和上次记下的不同，但其中每条记录这次都有、内容一致（磁盘上少 ${missing} 条），照常保存`);
       }
       const state = await measure(this.performance, 'adapter.restore', () => VerifiedHistory.recover(this.history, draft.archive, draft.commit.id));
-      if (this.blockTags !== false && await hash(draft.text) !== draft.commit.textDigest) fail('SAVE_TEXT_MISMATCH', '候选正文与提交摘要不对应，拒绝保存');
+      if (this.blockTags !== false && await hash(draft.text) !== draft.commit.textDigest && !operationsMatchCommit(draft.text, draft.commit, this.blockTags)) fail('SAVE_TEXT_MISMATCH', '候选正文与提交摘要不对应，拒绝保存');
       const chat = measureSync(this.performance, 'adapter.pack', () => this.pack(draft.archive, draft.binding, draft.text, state, draft.commit.id));
       const views = variableViews(chat[0].chat_metadata, chat.slice(1) as HostMessage[], key);
       const viewsMatch = remote && canonical(variableViews(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key)) === canonical(views)

@@ -163,6 +163,9 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
   let swipeSource: HostContext['eventSource'] | undefined;
   let swipeEventName: string | undefined;
   let swipeListener: ((event: any) => unknown) | undefined;
+  let swipedSource: HostContext['eventSource'] | undefined;
+  let swipedEventName: string | undefined;
+  let swipedListener: ((index: number) => unknown) | undefined;
 
   const totalLeaseCount = (): number => {
     let total = 0;
@@ -189,51 +192,82 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
     swipeSource = undefined;
     swipeEventName = undefined;
     swipeListener = undefined;
+    if (swipedSource && swipedEventName && swipedListener) {
+      try { swipedSource.removeListener(swipedEventName, swipedListener); } catch { /* host changed */ }
+    }
+    swipedSource = undefined;
+    swipedEventName = undefined;
+    swipedListener = undefined;
   };
 
   const ensureSwipeCoordinator = (): void => {
     let ctx: HostContext | undefined;
     try { ctx = scope.SillyTavern?.getContext?.(); } catch { return; }
     const source = ctx?.eventSource;
-    const eventName = ctx?.eventTypes?.MESSAGE_SWIPE_DELETED;
-    if (!source || !eventName) return;
-    if (swipeSource === source && swipeEventName === eventName && swipeListener) return;
-    removeSwipeCoordinator();
-    const handler = async (event: { messageId: number; swipeId: number; newSwipeId: number }) => {
-      let currentCtx: HostContext | undefined;
-      try { currentCtx = scope.SillyTavern?.getContext?.(); } catch { return; }
-      if (!currentCtx?.chatId) return;
-      const bound = activeControllersForChat(currentCtx.chatId);
-      if (!bound.length) return;
-      let shifted: ReturnType<typeof shiftSwipeVariables>;
-      try {
-        // Redline #2: shift message.variables slots ONCE for all namespaces.
-        shifted = shiftSwipeVariables(currentCtx.chat, event);
-      } catch (error) {
-        for (const c of bound) c.handleSwipeDeletionError(error);
-        return;
+    const deletedEventName = ctx?.eventTypes?.MESSAGE_SWIPE_DELETED;
+    const swipedName = ctx?.eventTypes?.MESSAGE_SWIPED;
+    if (!source) return;
+    if (deletedEventName && (swipeSource !== source || swipeEventName !== deletedEventName || !swipeListener)) {
+      if (swipeSource && swipeEventName && swipeListener) {
+        try { swipeSource.removeListener(swipeEventName, swipeListener); } catch { /* host changed */ }
       }
-      const failed = new Set<SillyTavernController>();
-      for (const c of bound) {
+      const handler = async (event: { messageId: number; swipeId: number; newSwipeId: number }) => {
+        let currentCtx: HostContext | undefined;
+        try { currentCtx = scope.SillyTavern?.getContext?.(); } catch { return; }
+        if (!currentCtx?.chatId) return;
+        const bound = activeControllersForChat(currentCtx.chatId);
+        if (!bound.length) return;
+        let shifted: ReturnType<typeof shiftSwipeVariables>;
         try {
-          if (c.runtime?.archive) {
-            rebindSwipeDeletionNamespace(shifted.message, c.runtime.archive, event, c.storageKey, shifted.previous);
-          }
+          // Redline #2: shift message.variables slots ONCE for all namespaces.
+          shifted = shiftSwipeVariables(currentCtx.chat, event);
         } catch (error) {
-          failed.add(c);
-          c.handleSwipeDeletionError(error);
+          for (const c of bound) c.handleSwipeDeletionError(error);
+          return;
         }
+        const failed = new Set<SillyTavernController>();
+        for (const c of bound) {
+          try {
+            if (c.runtime?.archive) {
+              rebindSwipeDeletionNamespace(shifted.message, c.runtime.archive, event, c.storageKey, shifted.previous);
+            }
+          } catch (error) {
+            failed.add(c);
+            c.handleSwipeDeletionError(error);
+          }
+        }
+        for (const c of bound) {
+          if (failed.has(c)) continue;
+          await c.handleAfterSwipeDeletion();
+        }
+      };
+      if (source.makeLast) source.makeLast(deletedEventName, handler);
+      else source.on(deletedEventName, handler);
+      swipeSource = source;
+      swipeEventName = deletedEventName;
+      swipeListener = handler;
+    }
+    if (swipedName && (swipedSource !== source || swipedEventName !== swipedName || !swipedListener)) {
+      if (swipedSource && swipedEventName && swipedListener) {
+        try { swipedSource.removeListener(swipedEventName, swipedListener); } catch { /* host changed */ }
       }
-      for (const c of bound) {
-        if (failed.has(c)) continue;
-        await c.handleAfterSwipeDeletion();
-      }
-    };
-    if (source.makeLast) source.makeLast(eventName, handler);
-    else source.on(eventName, handler);
-    swipeSource = source;
-    swipeEventName = eventName;
-    swipeListener = handler;
+      const onSwiped = async (index: number) => {
+        let currentCtx: HostContext | undefined;
+        try { currentCtx = scope.SillyTavern?.getContext?.(); } catch { return; }
+        if (!currentCtx?.chatId) return;
+        const bound = activeControllersForChat(currentCtx.chatId);
+        if (!bound.length) return;
+        const tokens = bound.map(c => c.bumpSwipeEpoch());
+        for (let i = 0; i < bound.length; i++) {
+          const c = bound[i]!;
+          if (!c.isDisposed) await c.handleMessageSwiped(index, tokens[i]);
+        }
+      };
+      source.on(swipedName, onSwiped);
+      swipedSource = source;
+      swipedEventName = swipedName;
+      swipedListener = onSwiped;
+    }
   };
 
   const ensureFetch = (): void => {
@@ -433,6 +467,7 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
             blockTags,
             waitBeforeRequest,
             toastWarnings,
+            coordinateSwipe: true,
             coordinateSwipeDeletion: true,
             ...(options.cache !== undefined ? { cache: options.cache } : {}),
           },
