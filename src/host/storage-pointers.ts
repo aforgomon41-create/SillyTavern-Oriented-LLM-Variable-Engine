@@ -74,15 +74,48 @@ export function reconcileSwipeDeletion(messages: HostMessage[], archive: Archive
 /** Hydrate only host identity pointers; persisted floor records stay compact and readable. */
 export function expandPointers(messages: HostMessage[], storageKey = 'solve'): void {
   for (const message of messages) {
-    for (const extra of [message.extra, ...(message.swipe_info ?? []).map(info => info.extra)]) {
+    const selected = message.swipe_id ?? 0;
+    const targets: Array<{ extra: Record<string, any> | undefined; isActive: boolean; slotIndex: number }> = [
+      { extra: message.extra, isActive: true, slotIndex: selected },
+      ...(message.swipe_info ?? []).map((info, i) => ({ extra: info?.extra, isActive: i === selected, slotIndex: i })),
+    ];
+    for (const { extra, isActive, slotIndex } of targets) {
       const saved = extra?.[storageKey];
       if (!saved || saved.ref === undefined) continue;
       if (Object.getOwnPropertyDescriptor(saved, 'messageId')?.enumerable === false) continue;
-      const index = saved.index ?? 0, floor = message.variables?.[index]?.[storageKey];
-      if (!Number.isInteger(index) || index < 0 || floor?.version !== 3 || readToken(floor.commit?.id) !== readToken(saved.ref))
-        fail('STORAGE_MISSING', '楼层正式记录缺少或回复指针不一致');
-      const expanded = { ref: saved.ref, ...(index ? { index } : {}), ...(saved.commits ? { commits: saved.commits } : {}) };
-      for (const [key, value] of Object.entries({ ...floorBinding(floor), nativeIndex: index, headId: readToken(saved.ref) }))
+      const refId = readToken(saved.ref);
+      const declaredIndex = saved.index ?? 0;
+      let resolvedIndex = declaredIndex;
+      let floor = message.variables?.[resolvedIndex]?.[storageKey];
+      if (!Number.isInteger(resolvedIndex) || resolvedIndex < 0 || floor?.version !== 3 || readToken(floor.commit?.id) !== refId) {
+        const slotFloor = message.variables?.[slotIndex]?.[storageKey];
+        if (slotFloor?.version === 3 && readToken(slotFloor.commit?.id) === refId) {
+          resolvedIndex = slotIndex;
+          floor = slotFloor;
+        } else {
+          const found = (message.variables ?? []).findIndex((v: any) => v?.[storageKey]?.version === 3 && readToken(v[storageKey].commit?.id) === refId);
+          if (found >= 0) {
+            resolvedIndex = found;
+            floor = message.variables![found]![storageKey];
+          } else if (!isActive) {
+            delete extra![storageKey];
+            continue;
+          } else {
+            fail('STORAGE_MISSING', '楼层正式记录缺少或回复指针不一致');
+          }
+        }
+      }
+      if (!isActive && resolvedIndex !== slotIndex) {
+        const ownerExtra = resolvedIndex === selected
+          ? message.extra?.[storageKey]
+          : message.swipe_info?.[resolvedIndex]?.extra?.[storageKey];
+        if (ownerExtra?.ref === saved.ref) {
+          delete extra![storageKey];
+          continue;
+        }
+      }
+      const expanded = { ref: saved.ref, ...(resolvedIndex ? { index: resolvedIndex } : {}), ...(saved.commits ? { commits: saved.commits } : {}) };
+      for (const [key, value] of Object.entries({ ...floorBinding(floor), nativeIndex: resolvedIndex, headId: refId }))
         Object.defineProperty(expanded, key, { value, writable: true, configurable: true, enumerable: false });
       extra![storageKey] = expanded;
     }

@@ -152,6 +152,7 @@ export function operationsMatchCommit(text: string, commit: Pick<Commit, 'action
   } else if (modelAction && modelAction.kind === 'operations' && hasOps(modelAction.operations)) {
     return false;
   }
+  if (!blockTags.mutual) return true;
   const userActions = commit.actions.filter(a => a.source === 'user');
   if (raw.mutual) {
     if (!userActions.length) return false;

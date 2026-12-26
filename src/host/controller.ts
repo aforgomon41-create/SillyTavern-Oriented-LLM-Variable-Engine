@@ -46,6 +46,7 @@ export interface AttachOptions {
   blockTags?: NamespaceBlockTags | false;
   waitBeforeRequest?: boolean;
   toastWarnings?: boolean;
+  coordinateSwipe?: boolean;
   coordinateSwipeDeletion?: boolean;
 }
 /** The operations in an operator model's answer: its operation block, or the bare JSON (code fences allowed). */
@@ -105,6 +106,7 @@ export class SillyTavernController {
   private operator?: AbortController;
   private processing: Promise<unknown> = Promise.resolve();
   private queued = 0;
+  private swipeEpoch = 0;
   private chatId: string;
   private generated = false;
   private generationEpoch = 0;
@@ -168,7 +170,8 @@ export class SillyTavernController {
       ctx.chatMetadata.variables = { ...ctx.chatMetadata.variables, [this.storageKey]: view };
     } catch { /* Stale/disposed contexts must not touch the next chat. */ }
   }
-  private async syncVariableViews(): Promise<void> {
+  bumpSwipeEpoch(): number { return ++this.swipeEpoch; }
+  private async syncVariableViews(options: { fatalOnDrift?: boolean } = {}): Promise<void> {
     this.assertBound();
     this.updateVariableSnapshot();
     if (this.ready && !this.runtime.pendingCount && !this.pendingImportError && !this.nativeHistoryChanged) {
@@ -177,7 +180,7 @@ export class SillyTavernController {
       // Stay usable; the next save writes the same views again.
       catch (error) {
         const code = describeError(error).code;
-        if (['REMOTE_HEAD_CHANGED', 'ARCHIVE_OWNERSHIP', 'STATE_NOT_ALIGNED', 'DEFINITION_SNAPSHOT_CHANGED', 'STORAGE_MISSING', 'STORAGE_HEAD_MISMATCH'].includes(code)) {
+        if (options.fatalOnDrift !== false && ['REMOTE_HEAD_CHANGED', 'ARCHIVE_OWNERSHIP', 'STATE_NOT_ALIGNED', 'DEFINITION_SNAPSHOT_CHANGED', 'STORAGE_MISSING', 'STORAGE_HEAD_MISMATCH'].includes(code)) {
           this.readyState = false; this.reason = describeError(error).message;
           throw error;
         }
@@ -209,6 +212,69 @@ export class SillyTavernController {
   async confirmNativeSave(saved: any): Promise<void> {
     if (this.disposed) return;
     await this.adapter.confirmNativeSaveGuard(saved);
+  }
+  handleMessageSwiped(index: number, token = this.bumpSwipeEpoch()): Promise<void> {
+    if (!this.ready && !this.runtime) return Promise.resolve();
+    const onError = (error: unknown) => this.report(error);
+    return this.enqueue(async () => {
+      if (this.disposed || token !== this.swipeEpoch) return;
+      this.operator?.abort(); this.adapter.invalidate();
+      // Selecting can lose a race with the tavern's own save right after a swipe: try again quietly before reporting.
+      let failure: unknown;
+      let matchedHead: string | undefined;
+      for (const wait of [0, 500, 1500]) {
+        if (wait) { await new Promise(resolve => setTimeout(resolve, wait)); if (this.disposed || token !== this.swipeEpoch) return; this.adapter.invalidate(); }
+        try {
+          const binding = this.adapter.binding(index);
+          const head = await this.adapter.selectedHead(binding);
+          matchedHead = head;
+          await this.runtime.select(head ?? this.findParent(index));
+          if (token !== this.swipeEpoch) return;
+          if (failure) this.record('AUTO_RETRY_SWIPE', `切换回复后恢复变量第一次失败（${describeError(failure).message}），重试成功`);
+          failure = undefined;
+          this.record('SWIPE_SELECTED', `已恢复楼层 ${index} 当前回复的变量状态`);
+          break;
+        } catch (error) { failure = error; }
+      }
+      if (token !== this.swipeEpoch) return;
+      if (failure) { this.readyState = false; throw failure; }
+      // Only auto-replay downstream commits when switching to an already-archived swipe; never during overswipe generation.
+      let aligned = true;
+      try { aligned = this.findParent(this.context().chat.length) === this.runtime.headId; } catch { aligned = false; }
+      let healed = false;
+      if (!aligned && matchedHead !== undefined) {
+        const nextFloor = this.context().chat.findIndex((m, i) => i > index && !m.is_user && !m.is_system && m.extra?.[this.storageKey]?.headId);
+        if (nextFloor >= 0) {
+          try {
+            await this.autoHealFrom(nextFloor);
+            healed = true;
+            aligned = true;
+            this.record('AUTO_REPLAY', `切换楼层 ${index} 回复后已自动重演对齐后续楼层`);
+          } catch (error) {
+            if (token !== this.swipeEpoch) return;
+            this.markDirty(`切换回复后自动对齐失败：${describeError(error).message}`);
+            return;
+          }
+        }
+      }
+      if (aligned && !this.readyState && !this.runtime.pendingCount && !this.pendingImportError) {
+        this.readyState = true;
+        this.reason = '';
+      }
+      if (token !== this.swipeEpoch) return;
+      if (matchedHead !== undefined && !healed) {
+        // Writing the variable snapshot back is secondary: the state is already selected; never lock readyState on drift.
+        try { await this.syncVariableViews({ fatalOnDrift: false }); }
+        catch (error) { this.record('SWIPE_SYNC_FAILED', `切换回复后写回变量快照失败（${describeError(error).message}），变量照常可用，下次保存时一并写入`, 'warning'); }
+      } else {
+        this.updateVariableSnapshot();
+      }
+      // A swipe that carries operations but was never processed (its save failed earlier, SOLVE was off…): process it now.
+      if (token === this.swipeEpoch) this.catchUp();
+    }).catch(error => {
+      if (token !== this.swipeEpoch) return;
+      onError(error);
+    });
   }
   handleAfterSwipeDeletion(): Promise<void> { return this.runDeleted(); }
   handleSwipeDeletionError(error: unknown): void {
@@ -297,7 +363,12 @@ export class SillyTavernController {
       if (drafts && !Array.isArray(drafts)) { this.pendingImportError = '本地草稿格式无效，可在调试面板中放弃'; this.record('PENDING_INVALID', this.pendingImportError, 'warning'); }
       if (Array.isArray(drafts) && drafts.length) {
         // A lost response can leave a draft which is already part of the confirmed archive.
-        const pending = drafts.filter(d => !archive!.commits[d.commit.id]);
+        const pending = drafts.filter((d: any) => {
+          if (!d || typeof d !== 'object') return true;
+          if (d.commit?.id && archive!.commits[d.commit.id]) return false;
+          if (typeof d.binding?.chatId === 'string' && d.binding.chatId !== ctx.chatId) return false;
+          return true;
+        });
         if (pending.length) {
           try { this.runtime.importPending(pending); }
           catch (error) { this.pendingImportError = describeError(error).message; this.record('PENDING_CONFLICT', `本地草稿无法导入：${this.pendingImportError}`, 'warning'); }
@@ -364,7 +435,7 @@ export class SillyTavernController {
           this.assertBound();
           const loaded = await this.adapter.load();
           if (!loaded || loaded.definitionHash !== def.fingerprint) fail('SAVE_VERIFY_FAILED', '换用当前结构后回读的聊天不对');
-          if (this.cache) await this.useCache(cache => cache.savePending(archive.sessionId, []));
+          if (this.cache) await this.useCache(cache => cache.savePendingForChat(archive.sessionId, this.chatId, []));
           this.record('ADOPTED', `这个聊天由另一版结构开局，已换用 ${def.id}@${def.version} 继续：${commits} 条变量记录在当前结构下逐条重算，结果与存档一致`, 'info');
           if (this.toastWarnings) try { (globalThis as any).toastr?.info(`这个聊天是用旧版结构开的，已换用当前版本继续。${commits} 条变量记录逐条重算过，结果完全一致。`, 'SOLVE', { timeOut: 8000 }); } catch { /* no toasts */ }
           return loaded;
@@ -430,7 +501,7 @@ export class SillyTavernController {
     this.assertBound();
     const loaded = await this.adapter.load();
     if (!loaded || loaded.definitionHash !== def.fingerprint) fail('SAVE_VERIFY_FAILED', '平滑升级后回读的聊天不对');
-    if (this.cache) await this.useCache(cache => cache.savePending(archive.sessionId, []));
+    if (this.cache) await this.useCache(cache => cache.savePendingForChat(archive.sessionId, this.chatId, []));
     this.record('ADOPTED', `已将旧版结构平滑升级为 ${def.id}@${def.version}，原有数据已保留并补全默认值`, 'info');
     if (this.toastWarnings) try { (globalThis as any).toastr?.info(`数据结构已平滑升级到 ${def.id}@${def.version}，原有变量已保留并自动补齐新增字段。`, 'SOLVE', { timeOut: 8000 }); } catch { /* no toasts */ }
     return loaded;
@@ -552,47 +623,12 @@ export class SillyTavernController {
       }
       finally { if (epoch === this.generationEpoch) { this.finalizingGeneration = false; this.notify(); } }
     });
-    this.listen('MESSAGE_SWIPED', (index: number) => {
-      if (!this.ready && !this.runtime) return;
-      return this.enqueue(async () => {
-        if (this.disposed) return;
-        this.operator?.abort(); this.adapter.invalidate();
-        // Selecting can lose a race with the tavern's own save right after a swipe: try again quietly before reporting.
-        let failure: unknown;
-        for (const wait of [0, 500, 1500]) {
-          if (wait) { await new Promise(resolve => setTimeout(resolve, wait)); if (this.disposed) return; this.adapter.invalidate(); }
-          try {
-            const binding = this.adapter.binding(index);
-            const head = await this.adapter.selectedHead(binding);
-            await this.runtime.select(head ?? this.findParent(index));
-            if (failure) this.record('AUTO_RETRY_SWIPE', `切换回复后恢复变量第一次失败（${describeError(failure).message}），重试成功`);
-            failure = undefined;
-            this.record('SWIPE_SELECTED', `已恢复楼层 ${index} 当前回复的变量状态`);
-            break;
-          } catch (error) { failure = error; }
-        }
-        if (failure) { this.readyState = false; throw failure; }
-        // If switching an intermediate swipe causes downstream commits to conflict, auto-replay downstream seamlessly.
-        let aligned = true;
-        try { aligned = this.findParent(this.context().chat.length) === this.runtime.headId; } catch { aligned = false; }
-        if (!aligned) {
-          const nextFloor = this.context().chat.findIndex((m, i) => i > index && !m.is_user && !m.is_system && m.extra?.[this.storageKey]?.headId);
-          if (nextFloor >= 0) {
-            try {
-              await this.autoHealFrom(nextFloor);
-              this.record('AUTO_REPLAY', `切换楼层 ${index} 回复后已自动重演对齐后续楼层`);
-            } catch (error) {
-              this.markDirty(`切换回复后自动对齐失败：${describeError(error).message}`);
-              return;
-            }
-          }
-        }
-        // Writing the variable snapshot back is secondary: the state is already selected; the next save writes it again.
-        try { await this.syncVariableViews(); } catch (error) { this.record('SWIPE_SYNC_FAILED', `切换回复后写回变量快照失败（${describeError(error).message}），变量照常可用，下次保存时一并写入`, 'warning'); }
-        // A swipe that carries operations but was never processed (its save failed earlier, SOLVE was off…): process it now.
-        this.catchUp();
-      }).catch(onError);
-    });
+    if (!this.options.coordinateSwipe) {
+      this.listen('MESSAGE_SWIPED', (index: number) => {
+        const token = this.bumpSwipeEpoch();
+        return this.handleMessageSwiped(index, token);
+      });
+    }
     // An edited reply: prose-only edits keep history intact; operation-block edits auto-replay inside the queue.
     this.listen('MESSAGE_EDITED', (index: number) => {
       if (this.blockTags === false) return;
@@ -963,7 +999,7 @@ export class SillyTavernController {
       if (align) this.checkAlignment();
       return result;
     } finally {
-      await this.useCache(cache => cache.savePending(this.runtime.sessionId, this.runtime.exportPending()));
+      await this.useCache(cache => cache.savePendingForChat(this.runtime.sessionId, this.chatId, this.runtime.exportPending()));
     }
   }
   async submit(operations: Batch, options: { actionId?: string; index?: number; authorInputs?: Json; expectedHead?: string } = {}): Promise<Commit> {
@@ -1070,25 +1106,32 @@ export class SillyTavernController {
       const archive = this.nativeHistoryChanged ? this.adapter.loadMemory()! : this.runtime.archive;
       const old = archive?.commits[message.extra?.[this.storageKey]?.headId];
       if (!old) fail('NO_SWIPE_STATE', '该回复没有可重放的归档');
-      const raw = extractRawBlocks(originalText, this.blockTags === false ? DEFAULT_BLOCK_TAGS : this.blockTags), actions: Action[] = [];
-      const prior = old.actions.find(a => a.source === 'model');
-      // An operation-free reply still carries its engine round and must be replayed with it.
-      if (raw.model || (this.core.definition.round && prior)) {
-        actions.push({ actionId: prior?.actionId ?? id('model-replay'), kind: 'operations', source: 'model', operations: raw.model ? parseOperations(raw.model) : [],
-          ...(prior?.authorInputs !== undefined ? { authorInputs: prior.authorInputs } : {}) });
-      }
-      if (raw.mutual) {
-        const values = JSON.parse(raw.mutual); assertJson(values);
-        if (!Array.isArray(values)) fail('MUTUAL_FORMAT', '玩家动作块必须为有序数组');
-        for (let i = 0; i < values.length; i++) {
-          const value: any = values[i];
-          if (value?.kind === 'operations' || value?.kind === 'module' || value?.kind === 'settings') {
-            if (value.source !== 'user' || typeof value.actionId !== 'string') fail('MUTUAL_FORMAT', '玩家动作身份无效');
-            if (value.kind === 'operations') parseOperations(JSON.stringify(value.operations));
-            else if (value.kind === 'settings') { if (!value.settings || typeof value.settings !== 'object' || Array.isArray(value.settings)) fail('MUTUAL_FORMAT', '设置动作无效'); }
-            else if (typeof value.module !== 'string' || typeof value.enabled !== 'boolean') fail('MUTUAL_FORMAT', '模块动作无效');
-            actions.push(value as Action);
-          } else actions.push({ actionId: `replay:${old.id}:${i}`, kind: 'operations', source: 'user', operations: parseOperations(JSON.stringify(value)) });
+      const actions: Action[] = [];
+      if (this.blockTags === false) {
+        actions.push(...clone(old.actions));
+      } else {
+        const raw = extractRawBlocks(originalText, this.blockTags);
+        const prior = old.actions.find(a => a.source === 'model');
+        // An operation-free reply still carries its engine round and must be replayed with it.
+        if (raw.model || (this.core.definition.round && prior)) {
+          actions.push({ actionId: prior?.actionId ?? id('model-replay'), kind: 'operations', source: 'model', operations: raw.model ? parseOperations(raw.model) : [],
+            ...(prior?.authorInputs !== undefined ? { authorInputs: prior.authorInputs } : {}) });
+        }
+        if (!this.blockTags.mutual) {
+          for (const userAction of old.actions.filter(a => a.source === 'user')) actions.push(clone(userAction));
+        } else if (raw.mutual) {
+          const values = JSON.parse(raw.mutual); assertJson(values);
+          if (!Array.isArray(values)) fail('MUTUAL_FORMAT', '玩家动作块必须为有序数组');
+          for (let i = 0; i < values.length; i++) {
+            const value: any = values[i];
+            if (value?.kind === 'operations' || value?.kind === 'module' || value?.kind === 'settings') {
+              if (value.source !== 'user' || typeof value.actionId !== 'string') fail('MUTUAL_FORMAT', '玩家动作身份无效');
+              if (value.kind === 'operations') parseOperations(JSON.stringify(value.operations));
+              else if (value.kind === 'settings') { if (!value.settings || typeof value.settings !== 'object' || Array.isArray(value.settings)) fail('MUTUAL_FORMAT', '设置动作无效'); }
+              else if (typeof value.module !== 'string' || typeof value.enabled !== 'boolean') fail('MUTUAL_FORMAT', '模块动作无效');
+              actions.push(value as Action);
+            } else actions.push({ actionId: `replay:${old.id}:${i}`, kind: 'operations', source: 'user', operations: parseOperations(JSON.stringify(value)) });
+          }
         }
       }
       const parent = this.findParent(index, archive);
@@ -1340,7 +1383,7 @@ export class SillyTavernController {
   private async dropStalePending(why: string): Promise<{ kind: 'model'; messageId: string } | { kind: 'user'; action: Action } | undefined> {
     const draft = this.runtime.exportPending()[0];
     const lastAction = draft?.commit.actions.at(-1);
-    if (this.cache) await this.cache.savePending(this.runtime.sessionId, []);
+    if (this.cache) await this.cache.savePendingForChat(this.runtime.sessionId, this.chatId, []);
     this.runtime.discardPending(); this.pendingImportError = undefined;
     this.adapter.invalidate();
     const archive = this.adapter.loadMemory(); if (!archive) fail('BROKEN_HISTORY', '当前聊天缺少归档');
@@ -1383,7 +1426,7 @@ export class SillyTavernController {
         }
       }
       // Persist first: an unavailable database must not revive a discarded draft on refresh.
-      if (this.cache) await this.cache.savePending(this.runtime.sessionId, []);
+      if (this.cache) await this.cache.savePendingForChat(this.runtime.sessionId, this.chatId, []);
       this.runtime.discardPending(); this.pendingImportError = undefined; this.record('PENDING_DISCARDED', '已放弃本地待保存操作；正式聊天中的历史不受影响');
     });
   }
