@@ -1,0 +1,10 @@
+{
+  "abiVersion": 1,
+  "abiMinor": 0,
+  "version": "0.9.0-preview.1",
+  "url": "kernel.min.js",
+  "sha256": "3b77e73d212535eb7ea4e64d1d5fe58cc1cb5b246ef2912112413926ce3a3f46",
+  "bytes": 409697,
+  "gzipBytes": 124273,
+  "generatedAt": "2026-12-26T05:31:03.608Z"
+}
