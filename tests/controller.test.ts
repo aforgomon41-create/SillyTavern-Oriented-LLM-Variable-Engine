@@ -51,6 +51,43 @@ test('控制器生成事件、双格式宏与重复结束信号', async () => {
   assert.ok(macros.get('solve_toon').handler({ unnamedArgs: [] }).includes('85'));
   controller.dispose(); assert.equal(macros.size, 0);
 });
+test('分段操作按顺序只提交一次，保留正文，编辑后重放仍区分玩家动作', async () => {
+  const { controller, ctx, hooks, saveNative } = await setup();
+  try {
+    const text = '受伤。<solve_operate>{"$inc":{"@alice.hp":-15}}</solve_operate>'
+      + '治疗。<solve_operate>[{"$set":{"@alice.hp":90}},{"$inc":{"@alice.hp":3}}]</solve_operate>';
+    ctx.chat.push({ mes: text, extra: {} });
+    const first = await controller.processMessage(1);
+    assert.equal(first!.actions.length, 1);
+    assert.equal(controller.getValue('@alice.hp'), 93);
+    assert.equal(ctx.chat[1]!.mes, text);
+    assert.equal(hooks[0]!(text), '受伤。治疗。');
+    assert.equal((await controller.processMessage(1))!.id, first!.id);
+    await controller.submit({ $inc: { '@alice.hp': -2 } }, { index: 1, actionId: 'player' });
+    assert.ok(ctx.chat[1]!.mes.startsWith(text));
+    ctx.chat[1]!.mes = ctx.chat[1]!.mes.replace('":3}', '":5}');
+    saveNative();
+    await controller.replayFrom(1);
+    assert.equal(controller.getValue('@alice.hp'), 93);
+    assert.deepEqual(controller.runtime.getCommit()!.actions.map(a => a.source), ['model', 'user']);
+  } finally { controller.dispose(); }
+});
+test('独立模型返回多个块时合并写回一块，后续重放不再请求', async () => {
+  let calls = 0;
+  const { controller, ctx } = await setup({ mode: 'out-of-band', operatorRequest: async () => {
+    calls++;
+    return '<solve_operate>{"$inc":{"@alice.hp":-10}}</solve_operate><solve_operate>[{"$inc":{"@alice.hp":2}}]</solve_operate>';
+  } });
+  try {
+    ctx.chat.push({ mes: '剧情。', extra: {} });
+    await controller.processMessage(1);
+    assert.equal(ctx.chat[1]!.mes.match(/<solve_operate>/gu)?.length, 1);
+    assert.equal(controller.getValue('@alice.hp'), 92);
+    await controller.replayFrom(1);
+    assert.equal(controller.getValue('@alice.hp'), 92);
+    assert.equal(calls, 1);
+  } finally { controller.dispose(); }
+});
 test('玩家并发两次动作按序归档，正文与累计动作一致', async () => {
   const { controller, ctx, addReply } = await setup();
   const index = addReply(); await controller.processMessage(index);

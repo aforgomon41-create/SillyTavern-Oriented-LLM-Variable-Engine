@@ -167,14 +167,33 @@ test('宏注册两个格式，读取同一状态，支持选择器', async () =>
   assert.ok(macros.get('solve_toon').handler({ unnamedArgs: ['@alice.hp'] }).includes('100'));
   assert.equal(macros.get('solve_val').handler({ unnamedArgs: ['@alice.hp'] }), '100');
 });
-test('危险路径、非法JSON值、重复与不完整操作块拒绝', async () => {
+test('多个模型块只展开最外层数组，保留顺序、原子组和独立的玩家块', () => {
+  const tags = { model: 'game_ops', mutual: 'player_ops' };
+  const first = { $inc: { hp: -10 } }, group = { $group: [{ $inc: { hp: 4 } }] };
+  const text = `<game_ops>${JSON.stringify(first)}</game_ops>休息<player_ops>[]</player_ops>`
+    + `<game_ops>${JSON.stringify([group, first])}</game_ops><game_ops>[]</game_ops>`;
+  assert.deepEqual(extractBlocks(text, tags), { model: [first, group, first], mutual: [] });
+  assert.equal(stripBlocks(text, tags), '休息');
+  assert.deepEqual(extractBlocks('<solve_operate>{}</solve_operate><solve_operate>{}</solve_operate>'), { model: [{}, {}] });
+});
+test('多块中任一标签不配对、嵌套、内容无效或总长度超限都拒绝整批', () => {
+  const valid = '<solve_operate>{"$inc":{"hp":1}}</solve_operate>';
+  const player = '<solve_mutual_operate>[]</solve_mutual_operate>';
+  for (const invalid of [
+    '<solve_operate>[]', '</solve_operate><solve_operate>', `<solve_operate>${valid}</solve_operate>`,
+    `<solve_operate>${player}</solve_operate>`, player + player, '<solve_operate>{"$unknown":{}}</solve_operate>',
+    '<solve_operate>[[{}]]</solve_operate>',
+  ]) assert.throws(() => extractBlocks(valid + invalid));
+  const large = `<solve_operate>${' '.repeat(500_000)}[]</solve_operate>`;
+  assert.throws(() => extractBlocks(large + large), { code: 'OPERATIONS_TOO_LARGE' });
+});
+test('危险路径、非法JSON值与不完整操作块拒绝', async () => {
   const { core, state } = await fixture();
   const result = await core.execute({ $set: { 'world.__proto__.polluted': true } }, state);
   assert.ok(result.feedback.some(f => f.code === 'UNSAFE_PATH'));
   assert.equal(({} as any).polluted, undefined);
   assert.throws(() => parseOperations('{"$eval":"alert(1)"}'));
   assert.throws(() => extractBlocks('<solve_operate>{}'));
-  assert.throws(() => extractBlocks('<solve_operate>{}</solve_operate><solve_operate>{}</solve_operate>'));
   assert.equal(stripBlocks('剧情<solve_operate>{"$inc":{}}</solve_operate>'), '剧情');
   assert.deepEqual(extractBlocks('<solve_operate>{"$set":{"world.weather":"雨"}}</solve_operate>').model, { $set: { 'world.weather': '雨' } });
   await assert.rejects(core.execute({ $set: { 'world.weather': NaN } }, state));

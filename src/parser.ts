@@ -36,8 +36,9 @@ function tagList(blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): Array<{ ki
     ? [{ kind: 'model', tag: validated.model }, { kind: 'mutual', tag: validated.mutual }]
     : [{ kind: 'model', tag: validated.model }];
 }
+const MAX_OPERATION_LENGTH = 1_000_000;
 export function parseOperations(text: string): Batch {
-  if (text.length > 1_000_000) fail('OPERATIONS_TOO_LARGE', '指令块超过 1 MB');
+  if (text.length > MAX_OPERATION_LENGTH) fail('OPERATIONS_TOO_LARGE', '指令块超过 1 MB');
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { try { parsed = JSON.parse(jsonrepair(text)); } catch { fail('INVALID_JSON', '操作 JSON 无法解析'); } }
   assertJson(parsed);
@@ -61,20 +62,39 @@ export function extractBlocks(text: string, blockTags: NamespaceBlockTags = DEFA
   const raw = extractRawBlocks(text, blockTags);
   return { ...(raw.model ? { model: parseOperations(raw.model) } : {}), ...(raw.mutual ? { mutual: parseOperations(raw.mutual) } : {}) };
 }
+/** Preserve a single block verbatim. Multiple model blocks represent one ordered JSON batch. */
 export function extractRawBlocks(text: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): { model?: string; mutual?: string } {
-  const out: { model?: string; mutual?: string } = {};
   const entries = tagList(blockTags);
-  const nestedRe = new RegExp(`</?(?:${entries.map(e => e.tag).join('|')})>`, 'u');
-  for (const { kind, tag } of entries) {
-    const opens = [...text.matchAll(new RegExp(`<${tag}>`, 'gu'))];
-    const closes = [...text.matchAll(new RegExp(`</${tag}>`, 'gu'))];
-    if (!opens.length && !closes.length) continue;
-    if (opens.length !== 1 || closes.length !== 1 || opens[0]!.index! >= closes[0]!.index!) fail('INCOMPLETE_BLOCK', `${tag} 必须完整且唯一`);
-    const body = text.slice(opens[0]!.index! + tag.length + 2, closes[0]!.index!);
-    if (nestedRe.test(body)) fail('NESTED_BLOCK', '操作块不能嵌套');
-    out[kind] = body;
+  const tags = new RegExp(`<(/?)(${entries.map(e => e.tag).join('|')})>`, 'gu');
+  const models: string[] = [];
+  let open: { tag: string; start: number } | undefined;
+  let mutual: string | undefined;
+  for (const match of text.matchAll(tags)) {
+    const tag = match[2]!;
+    if (!match[1]) {
+      if (open) fail('NESTED_BLOCK', `${tag} 操作块不能嵌套`);
+      open = { tag, start: match.index! + match[0].length };
+      continue;
+    }
+    if (open?.tag !== tag) fail('INCOMPLETE_BLOCK', `${tag} 标签不匹配`);
+    const body = text.slice(open.start, match.index);
+    if (tag === blockTags.model) models.push(body);
+    else {
+      if (mutual !== undefined) fail('INCOMPLETE_BLOCK', `${tag} 必须完整且唯一`);
+      mutual = body;
+    }
+    open = undefined;
   }
-  return out;
+  if (open) fail('INCOMPLETE_BLOCK', `${open.tag} 必须完整闭合`);
+  let model = models[0];
+  if (models.length > 1) {
+    if (models.reduce((size, body) => size + body.length, 0) > MAX_OPERATION_LENGTH) {
+      fail('OPERATIONS_TOO_LARGE', '模型指令块合计超过 1 MB');
+    }
+    // Validate each block before flattening only its outer array. Keep $group intact.
+    model = JSON.stringify(models.flatMap(body => parseOperations(body)));
+  }
+  return { ...(model !== undefined ? { model } : {}), ...(mutual !== undefined ? { mutual } : {}) };
 }
 function replaceBlocks(text: string, onBlock: (mutual: boolean, body: string) => string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string {
   // Linear indexOf scan avoids O(n^2) regex backtracking on repeated unclosed tags.

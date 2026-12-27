@@ -901,7 +901,7 @@ export class SillyTavernController {
     const feedback = this.runtime.getCommit()?.feedback ?? [];
     return [
       '# 任务\n你是变量更新器，不写故事。读下面的说明、当前变量和最近的对话，只根据【最新回复】里发生的事，写出这一轮要做的变量操作。'
-        + `\n只输出一个 <${tags.model}> 块（里面是操作的 JSON 数组），不要输出别的文字；这一轮没有变化就输出 <${tags.model}>[]</${tags.model}>。`,
+        + `\n只输出一个或多个 <${tags.model}> 块（每块写操作的 JSON 数组），不要输出别的文字；这一轮没有变化就输出 <${tags.model}>[]</${tags.model}>。`,
       sop(tags), schemaText(def, state), guide(def, state),
       `# 当前变量（${format === 'toon' ? 'TOON' : 'JSON'}）\n${encoded}`,
       ...(feedback.length ? [`# 上一轮的反馈\n${JSON.stringify(feedback)}`] : []),
