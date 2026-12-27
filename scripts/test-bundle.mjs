@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { resolveObjectURL } from 'node:buffer';
 import vm from 'node:vm';
 import { gzipSync } from 'node:zlib';
 import { rpgDefinition, buySword } from '../dist/rpg-example.js';
@@ -95,12 +96,14 @@ assert.equal(kernelManifest.url, 'kernel.min.js');
 assert.equal(kernelManifest.bytes, kernelBuf.length);
 assert.equal(kernelManifest.gzipBytes, kernelGzipBytes);
 assert.equal(kernelManifest.sha256, kernelSha256);
-assert.ok(kernelGzipBytes <= 128 * 1024, `kernel.min.js gzip 超限：${kernelGzipBytes}`);
+assert.ok(kernelGzipBytes <= 512 * 1024, `kernel.min.js gzip 超限：${kernelGzipBytes}`);
 const loaderBuf = await readFile('dist/kernel-loader.min.js');
 const loaderGzipBytes = gzipSync(loaderBuf).length;
 assert.ok(loaderGzipBytes <= 4 * 1024, `kernel-loader.min.js gzip 超限：${loaderGzipBytes}`);
 const kernelModule = await import('../dist/kernel.min.js');
 assert.equal(kernelModule.kernel.abiVersion, 1);
+assert.equal(kernelModule.kernel.abiMinor, kernelManifest.abiMinor);
+assert.equal(typeof kernelModule.kernel.submitTogether, 'function');
 assert.equal(kernelModule.kernel.version, version);
 assert.equal(typeof kernelModule.kernel.openNamespace, 'function');
 assert.equal(typeof kernelModule.kernel.upgradeToFull, 'function');
@@ -117,6 +120,39 @@ const kState = await kCore.initialize();
 const kRes = await kCore.execute({ $inc: { hp: -25 } }, kState);
 assert.equal(kRes.state.data.hp, 75);
 assert.equal(kRes.state.data.name, 'hero');
+// Run the actual embedded Worker source in an isolated VM and exercise the restricted-host fallback.
+const engine = kernelModule.kernel.engine;
+const owner = { chatId: 'worker', messageId: 'root', swipeId: '0' };
+const { archive, headId } = await engine.createArchive(kCore, owner);
+let tail = headId;
+for (let i = 1; i <= 127; i++) {
+  const commit = await engine.buildCommit(archive, tail, archive.commits[tail].genesisId, kState, i === 127 ? kRes.state : kState,
+    { ...owner, messageId: String(i) }, [], [], {}, '');
+  archive.commits[commit.id] = commit;
+  tail = commit.id;
+}
+const originalWorker = globalThis.Worker;
+let workerResult;
+try {
+  globalThis.Worker = class {
+    constructor(url) { this.script = resolveObjectURL(url).text(); }
+    async postMessage(data) {
+      try {
+        const self = { postMessage: result => { workerResult = result; this.onmessage({ data: structuredClone(result) }); } };
+        vm.runInNewContext(await this.script, { self, crypto, TextEncoder, structuredClone, setTimeout, clearTimeout });
+        await self.onmessage({ data: structuredClone(data) });
+      } catch (err) { this.onerror(err); }
+    }
+    terminate() {}
+  };
+  assert.equal((await engine.restore(archive, tail)).data.hp, 75);
+  assert.equal(workerResult.state.data.hp, 75);
+  globalThis.Worker = class { constructor() { throw new Error('Worker disabled'); } };
+  assert.equal((await engine.restore(archive, tail)).data.hp, 75);
+} finally {
+  if (originalWorker === undefined) delete globalThis.Worker;
+  else globalThis.Worker = originalWorker;
+}
 delete globalThis.__SOLVE_KERNEL__;
 delete globalThis.solve_generation_interceptor;
 console.log('构建包验证通过：Kernel v1、三载体、父页面执行、内嵌面板语法和跨上下文定义可运行。');

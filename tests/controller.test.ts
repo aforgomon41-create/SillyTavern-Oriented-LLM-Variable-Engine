@@ -88,6 +88,97 @@ test('独立模型返回多个块时合并写回一块，后续重放不再请�
     assert.equal(calls, 1);
   } finally { controller.dispose(); }
 });
+test('跳过解析失败的块，保留前后操作和错误位置，重放结果一致', async () => {
+  const { controller, ctx } = await setup();
+  try {
+    const text = '<solve_operate>{"$inc":{"@alice.hp":-15}}</solve_operate>'
+      + '<solve_operate>{invalid json}</solve_operate>'
+      + '<solve_operate>[{"$set":7,"$inc":{"@alice.hp":2}},{"$inc":{"@absent.hp":1}},{"$inc":{"@alice.hp":3}}]</solve_operate>';
+    ctx.chat.push({ mes: text, extra: {} });
+    const first = (await controller.processMessage(1))!;
+    assert.equal(controller.getValue('@alice.hp'), 90);
+    assert.equal(ctx.chat[1]!.mes, text);
+    assert.ok(first.feedback.some(f => f.block === 2 && f.level === 'L3'));
+    assert.ok(first.feedback.some(f => f.block === 3 && f.operation === 2 && f.code === 'ENTITY_NOT_FOUND'));
+    assert.ok(first.feedback.some(f => f.block === 3 && f.operation === 1 && f.code === 'INVALID_ARGUMENT'));
+    const replayed = await controller.replayMessage(1);
+    assert.deepEqual(replayed.feedback, first.feedback);
+    assert.equal(replayed.stateHash, first.stateHash);
+  } finally { controller.dispose(); }
+});
+
+test('重放多楼只写一次，取消不落盘，保存失败后可整批重试', async () => {
+  const env = await hostEnvironment();
+  let saves = 0;
+  const c = await attachSillyTavern(env.def, () => env.ctx, { cache: false }, (async (url, init) => {
+    if (url === '/api/chats/save') saves++;
+    return env.fetcher(url, init);
+  }) as typeof fetch);
+  try {
+    for (let i = 0; i < 3; i++) await c.processMessage(env.addReply());
+    const before = c.runtime.headId;
+    env.ctx.chat[1]!.mes = env.ctx.chat[1]!.mes.replace('-15', '-20');
+    const abort = new AbortController();
+    const execute = c.core.execute.bind(c.core);
+    let calls = 0;
+    c.core.execute = (...args) => { calls++; return execute(...args); };
+    saves = 0;
+    await assert.rejects(c.replayFrom(1, { signal: abort.signal, onProgress: () => abort.abort() }));
+    assert.equal(saves, 0);
+    assert.equal(c.runtime.headId, before);
+    env.setFailBefore(true);
+    await assert.rejects(c.replayFrom(1));
+    assert.equal(c.getPending()[0]!.replayIds?.length, 3);
+    assert.equal(calls, 3, '已完成的第一楼从中断前的检查点恢复');
+    env.setFailBefore(false);
+    saves = 0;
+    await c.retryPending();
+    assert.equal(saves, 1);
+    assert.equal(c.getValue('@alice.hp'), 50);
+    const progress: number[] = [];
+    saves = 0;
+    await c.replayFrom(1, { onProgress: (done, total) => { assert.equal(total, 3); progress.push(done); } });
+    assert.deepEqual(progress, [1, 2, 3]);
+    assert.equal(calls, 4, '相同基线和输入的后续回复仅核验并复用，不重复计算');
+    assert.equal(saves, 1);
+    assert.equal(c.getValue('@alice.hp'), 50);
+  } finally { c.dispose(); }
+});
+
+test('批量草稿重试会检查前面楼层的正文，不能只核对最后一楼', async () => {
+  const { controller, ctx, addReply, setFailBefore, files } = await setup();
+  try {
+    await controller.processMessage(addReply());
+    await controller.processMessage(addReply());
+    const saved = structuredClone(files.get(ctx.chatId));
+    setFailBefore(true);
+    await assert.rejects(controller.replayFrom(1));
+    setFailBefore(false);
+    ctx.chat[1]!.mes += '新的改动';
+    await assert.rejects(controller.retryPending(), { code: 'SOURCE_TEXT_CHANGED' });
+    assert.deepEqual(files.get(ctx.chatId), saved);
+    assert.ok(ctx.chat[1]!.mes.endsWith('新的改动'));
+  } finally { controller.dispose(); }
+});
+
+test('独立生成期间玩家改过变量或正文，迟到输出不能覆盖', async () => {
+  const { controller, addReply, ctx } = await setup();
+  try {
+    const index = addReply(); await controller.processMessage(index);
+    await assert.rejects(controller.generateOperations(async () => {
+      await controller.submit({ $inc: { '@alice.hp': 1 } });
+      return '{"$set":{"@alice.hp":1}}';
+    }), { code: 'HEAD_CHANGED' });
+    assert.equal(controller.getValue('@alice.hp'), 86);
+    await assert.rejects(controller.generateOperations(async () => {
+      ctx.chat[index]!.mes += '新剧情';
+      return '[]';
+    }), { code: 'SOURCE_TEXT_CHANGED' });
+    assert.ok(ctx.chat[index]!.mes.endsWith('新剧情'));
+    assert.equal(controller.getValue('@alice.hp'), 86);
+  } finally { controller.dispose(); }
+});
+
 test('玩家并发两次动作按序归档，正文与累计动作一致', async () => {
   const { controller, ctx, addReply } = await setup();
   const index = addReply(); await controller.processMessage(index);

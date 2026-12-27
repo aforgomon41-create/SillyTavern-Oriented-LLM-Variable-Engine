@@ -23,7 +23,7 @@ const definition = await compile({ id: 'long-chat-M', version: '1',
   entities: [{ path: 'items', type: 'item' }] });
 async function persist() { await mkdir(dirname(output), { recursive: true }); await writeFile(output, JSON.stringify(report, null, 2) + '\n'); }
 for (const length of lengths) {
-  const bytes = await readFile(`test-results/long-chat-fixtures/M-${length}.json`);
+  const bytes = await readFile(`${process.env.SOLVE_LONG_BENCH_FIXTURES ?? 'test-results/long-chat-fixtures'}/M-${length}.json`);
   const fixture = JSON.parse(bytes.toString('utf8')) as { archive: Archive; headId: string; state: LogicalState };
   const { archive, headId } = fixture;
   assert.equal(archive.definitionHash, definition.fingerprint);

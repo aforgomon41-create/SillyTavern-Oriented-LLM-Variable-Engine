@@ -1,5 +1,6 @@
 import { applyAction, buildCommit, headKey, restore } from './history.js';
-import { assertJson, canonical, clone, fail, hash } from './json.js';
+import { EntityGraph } from './entities.js';
+import { at, assertJson, canonical, clone, fail, hash } from './json.js';
 import { SolveCore } from './engine.js';
 import type { Action, Archive, ArchiveAdapter, Binding, Commit, LogicalState, SaveDraft } from './types.js';
 import { notifyCommitted } from './facets.js';
@@ -25,6 +26,14 @@ export class SolveRuntime {
     this.currentArchive = clone(currentArchive);
   }
   get archive(): Archive { return clone(this.currentArchive); }
+  headFor(binding: Pick<Binding, 'messageId' | 'swipeId'>): string | undefined { return this.currentArchive.heads[headKey(binding)]; }
+  get commitCount(): number { return Object.keys(this.currentArchive.commits).length; }
+  private readIndex?: EntityGraph;
+  getValue(path: string) {
+    if (!this.currentState) fail('STATE_NOT_READY', 'SOLVE 状态尚未恢复');
+    if (this.readIndex?.state !== this.currentState) this.readIndex = new EntityGraph(this.core.definition, this.currentState);
+    return clone(at(this.currentState.data, this.readIndex.resolve(path)));
+  }
   get headId(): string { return this.currentHead; }
   get busy(): boolean { return this.queued > 0; }
   get pendingCount(): number { return this.pending.size; }
@@ -51,7 +60,7 @@ export class SolveRuntime {
     if (epoch !== this.epoch) fail('STALE_SELECTION', '选中历史已经改变');
     this.currentHead = headId; this.currentState = state;
   }
-  invalidate(clearHistory = true): void { this.epoch++; this.currentState = undefined; if (clearHistory) this.history.clear(); }
+  invalidate(clearHistory = true): void { this.epoch++; this.currentState = undefined; this.readIndex = undefined; if (clearHistory) this.history.clear(); }
   submit(action: Action, binding: Binding, text: string, options: { expectedHead?: string; sourceText?: string } = {}): Promise<Commit> {
     const epoch = this.epoch;
     const expectedHead = options.expectedHead, sourceText = options.sourceText;
@@ -104,11 +113,12 @@ export class SolveRuntime {
         const aliases = revising ? { ...current.aliases, ...result.aliases } : result.aliases;
         const commit = await measure(this.performance, 'runtime.build', () => buildCommit(this.currentArchive, parentId, current.genesisId, base, result.state, identity, actions, feedback, aliases, text));
         if (epoch !== this.epoch) fail('STALE_ACTION', '归档准备期间选中历史已改变');
-        const archive = clone(this.currentArchive);
-        archive.commits[commit.id] = commit; archive.heads[headKey(identity)] = commit.id;
+        // Existing records are immutable. Public reads and adapter calls still receive detached copies.
+        const archive = { ...this.currentArchive, commits: { ...this.currentArchive.commits, [commit.id]: commit },
+          heads: { ...this.currentArchive.heads, [headKey(identity)]: commit.id } };
         draft = { archive, commit, text, binding: identity, expectedHead: this.currentHead,
           ...(sourceText !== undefined ? { sourceTextDigest: await hash(sourceText) } : {}) };
-        this.pending.set(key, clone(draft));
+        this.pending.set(key, draft);
       }
       await this.adapter.assertCurrent(identity);
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存前选中历史已改变');
@@ -120,7 +130,7 @@ export class SolveRuntime {
       if (epoch !== this.epoch) { this.pending.delete(key); fail('STALE_ACTION', '保存确认期间选中历史已改变'); }
       const confirmedState = await measure(this.performance, 'runtime.confirm', () => VerifiedHistory.recover(this.history, draft!.archive, draft!.commit.id));
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存恢复期间选中历史已改变');
-      this.currentArchive = clone(draft.archive); this.currentHead = draft.commit.id;
+      this.currentArchive = draft.archive; this.currentHead = draft.commit.id;
       this.currentState = confirmedState;
       this.pending.delete(key);
       if (this.core.definition.facets?.some(facet => facet.runtimeHooks?.onStateCommitted)) committed = { commit: clone(draft.commit), state: clone(confirmedState) };
@@ -164,7 +174,7 @@ export class SolveRuntime {
       await this.adapter.save(clone(draft));
       await this.adapter.assertCurrent(draft.binding);
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存确认期间历史已改变');
-      this.currentArchive = clone(draft.archive); this.currentHead = draft.commit.id; this.currentState = state; this.pending.delete(key);
+      this.currentArchive = draft.archive; this.currentHead = draft.commit.id; this.currentState = state; this.pending.delete(key);
       return clone(draft.commit);
     });
     this.queue = task.catch(() => undefined); return task.finally(() => { this.queued--; });
@@ -186,8 +196,22 @@ export class SolveRuntime {
       for (const [commitId, commit] of Object.entries(this.currentArchive.commits)) {
         if (!draft.archive.commits[commitId] || canonical(draft.archive.commits[commitId]) !== canonical(commit)) fail('PENDING_CONFLICT', '草稿缺少当前已存在的历史分支');
       }
+      const changed = new Set([headKey(draft.binding)]);
+      if (draft.replayIds) {
+        if (!draft.prepared || !Array.isArray(draft.replayIds) || draft.replayIds.at(-1) !== draft.commit.id) fail('PENDING_INVALID', '重放草稿末端不一致');
+        changed.clear();
+        let parent: string | undefined;
+        for (const id of draft.replayIds) {
+          const revision = draft.archive.commits[id];
+          if (!revision || revision.id !== id || revision.binding.chatId !== draft.binding.chatId
+              || (parent ? revision.parentId !== parent : !revision.parentId || !this.currentArchive.commits[revision.parentId])) fail('PENDING_INVALID', '重放草稿父链不一致');
+          const owner = headKey(revision.binding);
+          if (!this.currentArchive.heads[owner] || changed.has(owner) || draft.archive.heads[owner] !== id) fail('PENDING_INVALID', '重放草稿楼层归属无效');
+          changed.add(owner); parent = id;
+        }
+      }
       for (const [key, head] of Object.entries(this.currentArchive.heads)) {
-        if (key !== headKey(draft.binding) && draft.archive.heads[key] !== head) fail('PENDING_CONFLICT', '草稿的其他分支已过期');
+        if (!changed.has(key) && draft.archive.heads[key] !== head) fail('PENDING_CONFLICT', '草稿的其他分支已过期');
       }
       this.pending.set(draft.prepared ? `${headKey(draft.binding)}:prepared:${draft.commit.id}` : `${headKey(draft.binding)}:${action!.actionId}`, clone(draft));
     }

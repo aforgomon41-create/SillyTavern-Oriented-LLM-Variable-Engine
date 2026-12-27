@@ -47,6 +47,15 @@ for (const file of ['kernel.min.js', 'kernel-manifest.json', 'kernel-loader.min.
 }
 await writeFile(`${kernelDir}/version.json`, meta);
 
+// A fresh manifest must never point at the previous deployment's cached script.
+// Keep kernel.min.js for direct imports and older loaders.
+const manifest = JSON.parse(await readFile('dist/kernel-manifest.json', 'utf8'));
+const url = `kernel.${manifest.sha256}.min.js`;
+for (const directory of [latestDir, kernelDir]) {
+  await cp('dist/kernel.min.js', `${directory}/${url}`);
+  await writeFile(`${directory}/kernel-manifest.json`, JSON.stringify({ ...manifest, url, commit, shortCommit: commit.slice(0, 7) }, null, 2) + '\n');
+}
+
 const jsdelivrFastBase = repoSlug ? `https://testingcf.jsdelivr.net/gh/${repoSlug}@gh-pages/latest/` : '';
 const jsdelivrMainBase = repoSlug ? `https://cdn.jsdelivr.net/gh/${repoSlug}@gh-pages/latest/` : '';
 const jsdelivrKernelFastBase = repoSlug ? `https://testingcf.jsdelivr.net/gh/${repoSlug}@gh-pages/kernel-v1/` : '';

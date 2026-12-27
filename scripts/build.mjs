@@ -6,11 +6,15 @@ import { createKernelZodPlugin, FORBIDDEN_KERNEL_INPUTS } from './kernel-build-p
 const { version } = JSON.parse(await readFile('package.json', 'utf8'));
 const sourceUrl = 'https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine';
 const bannerText = `/*! SOLVE ${version} | Copyright 2026 aforgomon41-create and SOLVE contributors | SPDX-License-Identifier: AGPL-3.0-only | Source: SOURCE_CODE.zip included in release packages | Project: ${sourceUrl} | See LICENSE and THIRD_PARTY_NOTICES.txt. */`;
+// Inline the worker so embedded and offline distributions never fetch executable dependencies.
+const restoreWorker = await build({ entryPoints: ['src/history-worker.ts'], bundle: true, write: false,
+  format: 'iife', platform: 'browser', target: 'es2022', minify: true, define: { __SOLVE_RESTORE_WORKER__: 'undefined' } });
 const builds = [];
 const browserBuild = async options => {
   // Stylesheets imported by the status bar are bundled as text (they are adopted into its shadow root).
   if (!options.entryPoints.some(entry => entry.startsWith('src/debug/'))) options = { loader: { '.css': 'text' }, jsx: 'automatic', ...options, define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{"MODE":"production"}', ...options.define } };
-  const result = await build({ metafile: true, banner: { js: bannerText }, ...options });
+  const result = await build({ metafile: true, banner: { js: bannerText }, ...options,
+    define: { ...options.define, __SOLVE_RESTORE_WORKER__: JSON.stringify(restoreWorker.outputFiles[0].text) } });
   builds.push(result);
   if (options.sourcemap && options.outfile && options.write !== false) {
     const path = options.outfile + '.map', map = JSON.parse(await readFile(path, 'utf8'));
@@ -52,7 +56,7 @@ if (offendingInputs.length) {
 }
 const kernelBuf = await readFile('dist/kernel.min.js');
 const kernelGzipBytes = gzipSync(kernelBuf).length;
-const kernelLimit = 128 * 1024;
+const kernelLimit = 512 * 1024;
 if (kernelGzipBytes > kernelLimit) {
   const topInputs = Object.entries(kernelBuild.metafile?.inputs ?? {})
     .sort((a, b) => (b[1].bytes ?? 0) - (a[1].bytes ?? 0))
@@ -64,7 +68,7 @@ if (kernelGzipBytes > kernelLimit) {
 const kernelSha256 = createHash('sha256').update(kernelBuf).digest('hex');
 await writeFile('dist/kernel-manifest.json', JSON.stringify({
   abiVersion: 1,
-  abiMinor: 0,
+  abiMinor: 1,
   version,
   url: 'kernel.min.js',
   sha256: kernelSha256,

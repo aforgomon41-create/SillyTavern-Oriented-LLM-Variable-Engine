@@ -176,14 +176,16 @@ test('多个模型块只展开最外层数组，保留顺序、原子组和独�
   assert.equal(stripBlocks(text, tags), '休息');
   assert.deepEqual(extractBlocks('<solve_operate>{}</solve_operate><solve_operate>{}</solve_operate>'), { model: [{}, {}] });
 });
-test('多块中任一标签不配对、嵌套、内容无效或总长度超限都拒绝整批', () => {
+test('多块跳过单个坏块，嵌套、重复玩家记录和总长度超限仍拒绝', () => {
   const valid = '<solve_operate>{"$inc":{"hp":1}}</solve_operate>';
   const player = '<solve_mutual_operate>[]</solve_mutual_operate>';
   for (const invalid of [
-    '<solve_operate>[]', '</solve_operate><solve_operate>', `<solve_operate>${valid}</solve_operate>`,
-    `<solve_operate>${player}</solve_operate>`, player + player, '<solve_operate>{"$unknown":{}}</solve_operate>',
+    '<solve_operate>[]', '</solve_operate><solve_operate>', '<solve_operate>{"$unknown":{}}</solve_operate>',
     '<solve_operate>[[{}]]</solve_operate>',
-  ]) assert.throws(() => extractBlocks(valid + invalid));
+  ]) assert.deepEqual(extractBlocks(valid + invalid).model, [{ $inc: { hp: 1 } }]);
+  for (const invalid of [`<solve_operate>${valid}</solve_operate>`, `<solve_operate>${player}</solve_operate>`, player + player]) {
+    assert.throws(() => extractBlocks(valid + invalid));
+  }
   const large = `<solve_operate>${' '.repeat(500_000)}[]</solve_operate>`;
   assert.throws(() => extractBlocks(large + large), { code: 'OPERATIONS_TOO_LARGE' });
 });

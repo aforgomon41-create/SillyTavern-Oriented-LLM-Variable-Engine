@@ -1,6 +1,6 @@
 import * as engine from '../kernel-engine.js';
 import { SolveSessionManager } from './sessions.js';
-import type { SillyTavernController } from './controller.js';
+import { SillyTavernController } from './controller.js';
 import { browserWriteLock, kernelWriteLockKey, type HostContext } from './sillytavern.js';
 import { engineRequest, nativeSaveBody } from './fetch-origin.js';
 import { DEFAULT_BLOCK_TAGS, validateBlockTags, type NamespaceBlockTags } from '../parser.js';
@@ -13,7 +13,7 @@ export type { NamespaceBlockTags };
 export const NAMESPACE_PATTERN = /^[a-z][a-z0-9_-]{1,23}$/u;
 export const KERNEL_REGISTRY_KEY = '__SOLVE_KERNEL__';
 export const KERNEL_ABI_VERSION = 1 as const;
-export const KERNEL_ABI_MINOR = 0;
+export const KERNEL_ABI_MINOR = 1;
 export const KERNEL_FULL_HOOK = Symbol.for('solve.kernel.fullHook');
 export const KERNEL_RELEASE_FULL = Symbol.for('solve.kernel.releaseFull');
 export const KERNEL_FULL_STATE = Symbol.for('solve.kernel.fullState');
@@ -29,6 +29,8 @@ export interface KernelManifest {
   bytes: number;
   gzipBytes: number;
   generatedAt: string;
+  commit?: string;
+  shortCommit?: string;
 }
 
 export interface NamespaceOptions {
@@ -78,6 +80,7 @@ export interface SolveKernelV1 {
   readonly engine: typeof engine;
   /** 打开或复用一个命名空间并返回独立租约。同一命名空间重复打开须校验关键选项冲突。 */
   openNamespace(namespace: string, options?: NamespaceOptions): NamespaceLease;
+  submitTogether(changes: Record<string, { operations: engine.Batch; expectedHead: string }>, actionId: string): Promise<Record<string, engine.Commit>>;
   /** 列出当前活跃命名空间摘要，供诊断与二期调试台切换使用。 */
   listNamespaces(): Array<{
     namespace: string;
@@ -575,6 +578,13 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
     get isNative() { return isNative; },
     engine,
     openNamespace,
+    async submitTogether(changes, actionId) {
+      return SillyTavernController.submitTogether(Object.entries(changes).map(([name, change]) => {
+        const controller = namespaces.get(name)?.sessions.controller;
+        if (!controller) fail('NAMESPACE_UNBOUND', `命名空间 ${name} 尚未绑定`);
+        return { ...change, controller };
+      }), actionId);
+    },
     listNamespaces,
     upgradeToFull(options) {
       const nextNative = isNative || Boolean(options.native);

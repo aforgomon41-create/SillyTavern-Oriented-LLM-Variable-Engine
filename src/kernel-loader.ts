@@ -8,6 +8,17 @@ export interface KernelLoaderOptions {
   fetcher?: typeof fetch;
 }
 
+export interface KernelUpdateStatus {
+  running: KernelManifest;
+  available?: KernelManifest;
+  source: 'cache' | 'network';
+}
+const updateStatus = new WeakMap<object, KernelUpdateStatus>();
+export function getKernelUpdateStatus(scope: object = defaultScope()): KernelUpdateStatus | undefined {
+  const status = updateStatus.get(scope);
+  return status && structuredClone(status);
+}
+
 const REGISTRY_KEY = '__SOLVE_KERNEL__';
 const LOADING_KEY = '__SOLVE_KERNEL_LOADING__';
 const STORE_NAME = 'blobs';
@@ -31,7 +42,7 @@ async function sha256Hex(bytes: ArrayBuffer | Uint8Array, cryptoApi: Crypto = cr
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-interface CachedKernelEntry { manifest: KernelManifest; bytes?: Uint8Array | ArrayBuffer; code?: string }
+interface CachedKernelEntry { manifest: KernelManifest; bytes?: Uint8Array | ArrayBuffer; code?: string; previous?: CachedKernelEntry }
 
 function idbReq<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
@@ -58,7 +69,7 @@ async function readCache(dbName: string, idb?: IDBFactory): Promise<CachedKernel
   } catch { return undefined; } finally { db.close(); }
 }
 
-async function writeCache(dbName: string, entry: { manifest: KernelManifest; bytes: Uint8Array }, idb?: IDBFactory): Promise<void> {
+async function writeCache(dbName: string, entry: CachedKernelEntry, idb?: IDBFactory): Promise<void> {
   const db = await openCache(dbName, idb);
   if (!db) return;
   try {
@@ -93,10 +104,10 @@ async function fetchVerified(sources: readonly string[], fetcher: typeof fetch, 
       if (!cRes.ok) throw new Error(`HTTP ${cRes.status}`);
       const bytes = new Uint8Array(await cRes.arrayBuffer());
       const actual = await sha256Hex(bytes, cryptoApi);
-      if (actual !== manifest.sha256.toLowerCase()) throw new Error('Kernel SHA-256 校验失败');
+      if (bytes.byteLength !== manifest.bytes || actual !== manifest.sha256.toLowerCase()) throw new Error('Kernel SHA-256 校验失败');
       return { manifest, bytes };
     } catch (error) {
-      if ((error as { code?: string })?.code === 'KERNEL_ABI_INCOMPATIBLE') throw error;
+      if ((error as { code?: string; previous?: CachedKernelEntry })?.code === 'KERNEL_ABI_INCOMPATIBLE') throw error;
       lastError = error;
     }
   }
@@ -151,19 +162,25 @@ export async function loadSolveKernel(options: KernelLoaderOptions = {}): Promis
   const cryptoApi: Crypto = scope?.crypto ?? crypto;
   const idb: IDBFactory | undefined = scope?.indexedDB ?? (typeof indexedDB !== 'undefined' ? indexedDB : undefined);
   const promise = (async () => {
-    const cached = await readCache(cacheDbName, idb);
-    if (cached?.manifest?.abiVersion === 1) {
+    const entry = await readCache(cacheDbName, idb);
+    for (const cached of [entry, entry?.previous]) {
+      if (cached?.manifest?.abiVersion !== 1) continue;
       const cachedBytes = cached.bytes
         ? (ArrayBuffer.isView(cached.bytes) ? new Uint8Array(cached.bytes.buffer, cached.bytes.byteOffset, cached.bytes.byteLength) : cached.bytes instanceof ArrayBuffer ? new Uint8Array(cached.bytes) : undefined)
         : typeof cached.code === 'string' ? new TextEncoder().encode(cached.code) : undefined;
       if (cachedBytes) {
         const digest = await sha256Hex(cachedBytes, cryptoApi);
-        if (digest === cached.manifest.sha256.toLowerCase()) {
-          await execModule(scope, new TextDecoder().decode(cachedBytes));
+        if (typeof cached.manifest.sha256 === 'string' && cachedBytes.byteLength === cached.manifest.bytes && digest === cached.manifest.sha256.toLowerCase()) {
+          try { await execModule(scope, new TextDecoder().decode(cachedBytes)); } catch { /* retry from verified sources */ }
           const loaded = assertCompatibleKernel(scope);
           if (loaded) {
+            const status: KernelUpdateStatus = { running: cached.manifest, source: 'cache' };
+            updateStatus.set(scope, status);
             void fetchVerified(sources, fetcher, timeoutMs, cryptoApi).then(fresh => {
-              if (fresh.manifest.sha256 !== cached.manifest.sha256) return writeCache(cacheDbName, fresh, idb);
+              if (fresh.manifest.sha256 !== cached.manifest.sha256 && !(Date.parse(fresh.manifest.generatedAt) < Date.parse(cached.manifest.generatedAt))) {
+                status.available = fresh.manifest;
+                return writeCache(cacheDbName, { ...fresh, previous: { manifest: cached.manifest, bytes: cachedBytes } }, idb);
+              }
             }).catch(() => undefined);
             return loaded;
           }
@@ -171,10 +188,11 @@ export async function loadSolveKernel(options: KernelLoaderOptions = {}): Promis
       }
     }
     const fresh = await fetchVerified(sources, fetcher, timeoutMs, cryptoApi);
-    await writeCache(cacheDbName, fresh, idb);
     await execModule(scope, new TextDecoder().decode(fresh.bytes));
     const loaded = assertCompatibleKernel(scope);
     if (!loaded) throw new Error('SOLVE Kernel 执行后未注册 window.__SOLVE_KERNEL__');
+    updateStatus.set(scope, { running: fresh.manifest, source: 'network' });
+    await writeCache(cacheDbName, fresh, idb);
     return loaded;
   })().finally(() => { delete scope[LOADING_KEY]; });
   scope[LOADING_KEY] = promise;

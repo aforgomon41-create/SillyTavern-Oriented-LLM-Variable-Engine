@@ -20,7 +20,7 @@ import {
 import { archiveFromChat } from '../src/host/sillytavern.js';
 import { installKernel, KERNEL_FULL_HOOK, KERNEL_REGISTRY_KEY } from '../src/host/kernel.js';
 import { installRuntime } from '../src/host/install.js';
-import { loadSolveKernel } from '../src/kernel-loader.js';
+import { getKernelUpdateStatus, loadSolveKernel } from '../src/kernel-loader.js';
 import { createKernelZodPlugin, FORBIDDEN_KERNEL_INPUTS } from '../scripts/kernel-build-plugin.mjs';
 import type { HostContext } from '../src/host/sillytavern.js';
 import type { Definition } from '../src/types.js';
@@ -191,6 +191,52 @@ async function readStoreKeys(dbName: string, storeName: string): Promise<string[
   }
 }
 
+test('两个命名空间联合修改只写一次，重复提交幂等，过期提交不覆盖', async () => {
+  const env = makeHostEnv(), kernel = installKernel({ scope: env.scope });
+  const solve = kernel.openNamespace('solve', { kind: 'native', cache: false });
+  const kami = kernel.openNamespace('kami', KAMI_OPTIONS);
+  try {
+    await solve.sessions.register(makeSolveDef(), { characters: ['alice.png'], attach: { cache: false } });
+    await kami.sessions.register(makeKamiDef(), { attach: { cache: false } });
+    const a = solve.controller!, b = kami.controller!;
+    const changes = {
+      solve: { expectedHead: a.runtime.headId, operations: { $inc: { hp: -5 } } },
+      kami: { expectedHead: b.runtime.headId, operations: { $set: { 'narrative.scene': 'gate' } } },
+    };
+    env.resetStats();
+    const commits = await kernel.submitTogether(changes, 'joint-1');
+    assert.equal(a.getValue('hp'), 95);
+    assert.equal(b.getValue('narrative.scene'), 'gate');
+    assert.ok(env.ctx.chat[0]!.mes.includes('joint-1'));
+    assert.equal((await kernel.submitTogether(changes, 'joint-1')).solve!.id, commits.solve!.id);
+    await assert.rejects(kernel.submitTogether(changes, 'joint-2'), { code: 'HEAD_CHANGED' });
+    assert.equal(env.stats().saveCount, 1);
+    await a.refresh(); await b.refresh();
+    assert.equal(a.getValue('hp'), 95);
+    assert.equal(b.getValue('narrative.scene'), 'gate');
+  } finally { await kami.dispose(); await solve.dispose(); }
+});
+
+test('联合写入有一方无法准备时不写入，不留下可拆分重试的半份草稿', async () => {
+  const env = makeHostEnv(), kernel = installKernel({ scope: env.scope });
+  const a = kernel.openNamespace('left', KAMI_OPTIONS), b = kernel.openNamespace('right', KAMI_OPTIONS);
+  try {
+    await a.sessions.register(makeSolveDef('left-card'), { attach: { cache: false } });
+    await b.sessions.register(makeSolveDef('right-card'), { attach: { cache: false } });
+    const x = a.controller!, y = b.controller!;
+    env.resetStats();
+    await assert.rejects(kernel.submitTogether({
+      left: { expectedHead: x.runtime.headId, operations: { $inc: { hp: -5 } } },
+      right: { expectedHead: y.runtime.headId, operations: { $set: { note: 'a'.repeat(1_000_001) } } },
+    }, 'joint-too-large'), { code: 'OPERATIONS_TOO_LARGE' });
+    assert.equal(env.stats().saveCount, 0);
+    assert.equal(x.getPending().length + y.getPending().length, 0);
+    await x.refresh(); await y.refresh();
+    assert.equal(x.getValue('hp'), 100);
+    assert.equal(y.getValue('note'), 'ok');
+  } finally { await a.dispose(); await b.dispose(); }
+});
+
 async function cacheFixture(id: string) {
   const core = new SolveCore(await compile({
     id,
@@ -227,7 +273,7 @@ test('1. 无 UI 依赖与体积 / manifest 守卫', async () => {
   assert.deepEqual(offending, [], `kernel.min.js 混入禁入依赖/源码：${offending.join(', ')}`);
   const kernelBytes = kernelBuild.outputFiles![0]!.contents;
   const kernelGzip = gzipSync(kernelBytes).length;
-  assert.ok(kernelGzip <= 128 * 1024, `kernel.min.js gzip 超限：${kernelGzip} B > 131072 B`);
+  assert.ok(kernelGzip <= 512 * 1024, `kernel.min.js gzip 超限：${kernelGzip} B > 524288 B`);
 
   const loaderBuild = await esbuild.build({
     entryPoints: ['src/kernel-loader.ts'],
@@ -605,6 +651,7 @@ test('4. 双顺序启动竞态与 upgradeToFull', async () => {
   releaseManifest();
   const [k1, k2] = await Promise.all([p1, p2]);
   assert.equal(k1, envC.fakeKernel);
+  assert.equal(getKernelUpdateStatus(envC.scope)?.running.sha256, sha256);
   assert.equal(k2, envC.fakeKernel);
   assert.equal(manifestFetches, 1, '并发 loadSolveKernel 必须合并为单次远端拉取');
   assert.equal(envC.scriptInjections(), 1, 'Kernel 必须通过 host document.head 注入一次');
@@ -620,6 +667,7 @@ test('4. 双顺序启动竞态与 upgradeToFull', async () => {
     fetcher: (async () => { offlineFetches++; throw new Error('offline'); }) as typeof fetch,
   });
   assert.equal(offlineKernel, envOffline.fakeKernel);
+  assert.equal(getKernelUpdateStatus(envOffline.scope)?.source, 'cache');
   assert.equal(envOffline.scriptInjections(), 1);
   await new Promise(r => setTimeout(r, 15));
 

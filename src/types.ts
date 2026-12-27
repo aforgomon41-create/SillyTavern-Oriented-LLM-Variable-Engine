@@ -25,7 +25,7 @@ export interface LogicalState {
     migration?: PendingMigration;
   };
 }
-export interface Feedback { level: 'L1' | 'L2' | 'L3'; code: string; message: string; path?: string; statement?: number }
+export interface Feedback { level: 'L1' | 'L2' | 'L3'; code: string; message: string; path?: string; statement?: number; block?: number; operation?: number }
 export interface EntitySpec { path: string; type: string; singletonId?: string; nullable?: boolean }
 export interface EntityEntry { id: string; pointer: string; type: string; owner?: string }
 export interface RefSpec {
@@ -173,7 +173,7 @@ export interface Archive {
   heads: Record<string, string>;
   authoring?: DefinitionSnapshot;
 }
-export interface SaveDraft { archive: Archive; commit: Commit; text: string; binding: Binding; expectedHead: string | null; sourceTextDigest?: string; prepared?: true }
+export interface SaveDraft { archive: Archive; commit: Commit; text: string; binding: Binding; expectedHead: string | null; sourceTextDigest?: string; prepared?: true; replayIds?: string[] }
 export interface ArchiveAdapter {
   assertCurrent(binding: Binding): void | Promise<void>;
   save(draft: SaveDraft): Promise<void>;

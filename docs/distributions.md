@@ -14,9 +14,11 @@
 
 面向不需要状态栏、调试面板、BGM、提示词注入与官方结构的外部调用方（例如通用预设）。详见 [Kernel v1 需求与架构规范](kernel-v1-requirements.md)。
 
-- `dist/kernel.min.js`：ESM、`minify: true`、ES2022，经 `scripts/kernel-build-plugin.mjs`（构建期校验插件命中计数，避免 `zod` 升级后静默失效）仅在 `kernel.min.js` 中裁剪 `zod@4.6.7` 的未使用部分——**保留** `z.locales.en` 与核心校验 API，**不含** 非英语 `z.locales.*`、`z.toJSONSchema` / `z.fromJSONSchema`、`z.iso`、`z.compile` 与 `z.core` barrel（所有完整载体仍保留完整 `zod`）；并通过 esbuild metafile 强断言不含 `react` / `react-dom` / `radix-ui` / `lucide-react` / `@xyflow/react` / `@dagrejs/dagre` / `@dnd-kit/` / `json-edit-react` / `src/ui/` / `src/debug/` / `src/official/` 等模块（`0.9.0-preview.1` 实测 405,677 B，gzip **123,029 B / 120.15 KB ≤ 128 KB**）。
-- `dist/kernel-manifest.json`：记录 `abiVersion`（1）、`abiMinor`（0）、`version`、`url`、`sha256`、`bytes`、`gzipBytes` 与 `generatedAt`。
-- `dist/kernel-loader.min.js`：轻量远程加载器参考实现（4,871 B，gzip **2,251 B ≤ 4 KB**），提供已有内核零下载复用、并发合并（`__SOLVE_KERNEL_LOADING__`）、宿主 realm `<script type="module">` 注入（防助手 `iframe` 卸载冻结）、主备 CDN 与同源 manifest URL 校验、WebCrypto SHA-256 校验与原始字节 IndexedDB 离线缓存。
+- `dist/kernel.min.js`：ESM、`minify: true`、ES2022，经 `scripts/kernel-build-plugin.mjs`（构建期校验插件命中计数，避免 `zod` 升级后静默失效）仅在 `kernel.min.js` 中裁剪 `zod@4.6.7` 的未使用部分——**保留** `z.locales.en` 与核心校验 API，**不含** 非英语 `z.locales.*`、`z.toJSONSchema` / `z.fromJSONSchema`、`z.iso`、`z.compile` 与 `z.core` barrel（所有完整载体仍保留完整 `zod`）；并通过 esbuild metafile 强断言不含 `react` / `react-dom` / `radix-ui` / `lucide-react` / `@xyflow/react` / `@dagrejs/dagre` / `@dnd-kit/` / `json-edit-react` / `src/ui/` / `src/debug/` / `src/official/` 等模块（gzip 上限 **512 KiB**，即 524,288 字节）。
+- `dist/kernel-manifest.json`：记录 `abiVersion`（1）、`abiMinor`（1）、`version`、`url`、`sha256`、`bytes`、`gzipBytes` 与 `generatedAt`。
+- `dist/kernel-loader.min.js`：轻量远程加载器参考实现（gzip 上限 4 KiB），提供已有内核零下载复用、并发合并（`__SOLVE_KERNEL_LOADING__`）、宿主 realm `<script type="module">` 注入（防助手 `iframe` 卸载冻结）、主备 CDN 与同源 manifest URL 校验、WebCrypto SHA-256 校验与原始字节 IndexedDB 离线缓存。
+
+在线清单另含 `commit` 和 `shortCommit`，脚本地址采用 `kernel.<sha256>.min.js`，避免新清单读到同名的旧内核。兼容地址 `kernel.min.js` 仍可用。新加载器核对长度和摘要，后台发现新版后留到下次加载，保留上一份已运行的内核供回退。通过同一加载器模块的 `getKernelUpdateStatus()` 可读取 `running`（正在运行的清单）、`source`（缓存或网络）和 `available`（已发现的更新）。复用其他入口已经安装的内核时可能没有清单记录。
 
 `npm run build:pages` 会将上述产物同步输出到 `_site/latest/` 和锁主版本目录 `_site/kernel-v1/`（含 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.md`）：
 

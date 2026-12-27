@@ -36,6 +36,12 @@ export class SolveCore {
       write(start.data, parts, await parseInput(this.definition, start, parts, round, true, notes));
     }
     const runner = new Runner(this.definition, start, context);
+    const blocks = context.source === 'model' ? (context.authorInputs as any)?.solveBlocks : undefined;
+    if (Array.isArray(blocks?.skipped)) for (const skipped of blocks.skipped) {
+      if (Number.isSafeInteger(skipped?.block) && typeof skipped.code === 'string') {
+        notes.push({ level: 'L3', code: skipped.code, block: skipped.block, message: `第 ${skipped.block} 个模型操作块无法解析，已跳过` });
+      }
+    }
     await runner.run(operations, false, 0);
     // The migration instruction is shown to exactly one model action.
     if (context.source === 'model' && runner.state.engineState.migration) delete runner.state.engineState.migration;
@@ -83,6 +89,19 @@ export class SolveCore {
   }
 }
 
+/** Numeric increments never add keys or change references. Share untouched branches of our private state. */
+function copyNumericPath(state: LogicalState, parts: string[]): LogicalState {
+  const shallow = (v: any) => Array.isArray(v) ? v.slice() : { ...v };
+  const data = shallow(state.data);
+  let cursor: any = data;
+  for (const key of parts.slice(0, -1)) {
+    safeKey(key);
+    if (!Object.hasOwn(cursor, key) || !cursor[key] || typeof cursor[key] !== 'object') return clone(state);
+    cursor = cursor[key] = shallow(cursor[key]);
+  }
+  return { ...state, data };
+}
+
 class Runner {
   feedback: Feedback[] = [];
   aliases: Record<string, string> = {};
@@ -90,6 +109,11 @@ class Runner {
   count = 0;
   constructor(private def: CompiledDefinition, public state: LogicalState, private context: ExecutionContext) {}
   private partial = false;
+  private index?: { state: LogicalState; graph: EntityGraph };
+  private currentGraph(): EntityGraph {
+    if (this.index?.state !== this.state) this.index = { state: this.state, graph: this.graph() };
+    return this.index.graph;
+  }
   private graph(state = this.state): EntityGraph { return new EntityGraph(this.def, state, this.partial); }
   private issue(error: unknown): void {
     const e = error instanceof SolveError ? error : new SolveError('AUTHOR_OR_EXECUTION_ERROR', error instanceof Error ? error.message : String(error));
@@ -99,18 +123,28 @@ class Runner {
     if (depth > 8) { this.issue(new SolveError('GROUP_DEPTH', '原子组最多嵌套 8 层')); return false; }
     const list = Array.isArray(batch) ? batch : [batch];
     let success = true;
-    for (const object of list) {
+    const sources = !depth && this.context.source === 'model' ? (this.context.authorInputs as any)?.solveBlocks?.sources : undefined;
+    let operation = 0;
+    for (const [index, object] of list.entries()) {
+      const firstNote = this.feedback.length;
+      const block = sources?.[index];
+      operation = index && sources?.[index - 1] === block ? operation + 1 : 1;
       try {
         if (!object || typeof object !== 'object' || Array.isArray(object)) fail('INVALID_BATCH', '操作数组成员必须是对象');
         const keys = Object.keys(object);
-        if (keys.some(k => !OPERATORS.includes(k as any))) fail('UNKNOWN_OPERATOR', '存在不支持的算子');
+        for (const key of keys) if (!OPERATORS.includes(key as any)) {
+          this.issue(new SolveError('UNKNOWN_OPERATOR', '不支持的算子：' + key)); success = false;
+          if (strict) return false;
+        }
         const plan: Statement[] = [];
-        const g = this.graph();
+        const g = this.currentGraph();
         for (const op of OPERATORS.filter(o => o !== '$group')) {
           if (!Object.hasOwn(object, op)) continue;
           const value = object[op];
-          if (op === '$unset' || op === '$deleteEntity') for (const path of targets(value)) plan.push({ op, path });
-          else for (const [path, v] of entries(value)) plan.push({ op, path, value: v });
+          try {
+            if (op === '$unset' || op === '$deleteEntity') for (const path of targets(value)) plan.push({ op, path });
+            else for (const [path, v] of entries(value)) plan.push({ op, path, value: v });
+          } catch (error) { this.issue(error); success = false; if (strict) return false; }
         }
         // Normalize entity upgrades before assigning phase, not during execution.
         for (const s of plan) {
@@ -139,10 +173,12 @@ class Runner {
         // Duplicate writes to the exact same path conflict; parent/child $set paths run shallow-to-deep.
         const sets = plan.filter(s => s.op === '$set');
         const conflicts = new Set<Statement>();
-        for (let i = 0; i < sets.length; i++) for (let j = i + 1; j < sets.length; j++) {
-          let a: string, b: string;
-          try { a = pointer(g.resolve(sets[i]!.path)); b = pointer(g.resolve(sets[j]!.path)); } catch { continue; }
-          if (a === b) { conflicts.add(sets[i]!); conflicts.add(sets[j]!); }
+        const firstByPath = new Map<string, Statement>();
+        for (const s of sets) {
+          let path: string;
+          try { path = pointer(g.resolve(s.path)); } catch { continue; }
+          const first = firstByPath.get(path);
+          if (first) { conflicts.add(first); conflicts.add(s); } else firstByPath.set(path, s);
         }
         // Entities created by one object may reference each other (a district and the house inside it).
         const creates = plan.filter(s => s.op === '$createEntity' && !conflicts.has(s));
@@ -154,18 +190,29 @@ class Runner {
         for (const s of rest) {
           if (++this.count > MAX_STATEMENTS) fail('STATEMENT_LIMIT', '一次执行最多 2000 条操作');
           if (conflicts.has(s)) { this.issue(new SolveError('CONFLICTING_PATHS', '同一 $set 中父子路径冲突', s.path)); success = false; if (strict) return false; continue; }
-          const next = clone(this.state), notes: Feedback[] = [], aliases = { ...this.aliases };
+          const notes: Feedback[] = [], aliases = { ...this.aliases };
           try {
+            const beforeGraph = this.currentGraph();
+            if (s.op === '$inc' && !this.def.uniqueHolds?.length && !Object.values(this.def.numeric ?? {}).some(rule => rule.destroyOnZero)) {
+              const next = copyNumericPath(this.state, beforeGraph.resolve(s.path, aliases));
+              await this.statement(s, next, strict, notes, aliases, beforeGraph);
+              assertListCaps(this.def, this.state, next);
+              await validateStored(this.def, next, this.context, strict);
+              this.state = next; this.index = { state: next, graph: beforeGraph };
+              this.feedback.push(...notes); this.applied++;
+              continue;
+            }
+            const next = clone(this.state);
             await this.statement(s, next, strict, notes, aliases);
-            const beforeGraph = this.graph(this.state), afterGraph = this.graph(next);
+            const afterGraph = this.graph(next);
             for (const [entityId, old] of beforeGraph.entities) {
               const current = afterGraph.entities.get(entityId);
               if (current && current.type !== old.type) fail('ENTITY_TYPE', '结构搬移不能改变已有实体类型');
             }
-            this.destroyZero(next, this.state);
+            this.destroyZero(next, this.state, afterGraph, beforeGraph);
             moveUniqueHolds(this.def, next, this.state, notes);
             assertListCaps(this.def, this.state, next);
-            await validateStored(this.def, next, this.context, strict); this.graph(next);
+            await validateStored(this.def, next, this.context, strict); this.index = { state: next, graph: this.graph(next) };
             this.state = next; this.aliases = aliases; this.feedback.push(...notes); this.applied++;
           } catch (error) { this.issue(error); success = false; if (strict) return false; }
         }
@@ -186,6 +233,12 @@ class Runner {
           }
         }
       } catch (error) { this.issue(error); success = false; if (strict) return false; }
+      finally {
+        if (Number.isSafeInteger(block)) for (const note of this.feedback.slice(firstNote)) {
+          note.block = block; note.operation = operation;
+          note.message = `第 ${block} 块第 ${operation} 项：${note.message}`;
+        }
+      }
     }
     return success;
   }
@@ -217,10 +270,10 @@ class Runner {
           const current = afterGraph.entities.get(entityId);
           if (current && current.type !== old.type) fail('ENTITY_TYPE', '结构搬移不能改变已有实体类型');
         }
-        this.destroyZero(next, this.state);
+        this.destroyZero(next, this.state, afterGraph, beforeGraph);
         moveUniqueHolds(this.def, next, this.state, notes);
         assertListCaps(this.def, this.state, next);
-        await validateStored(this.def, next, this.context, strict); this.graph(next);
+        await validateStored(this.def, next, this.context, strict); this.index = { state: next, graph: this.graph(next) };
       } catch (error) {
         const where = error instanceof SolveError ? error.path : undefined;
         const culprit = where ? [...owned].sort((a, b) => b[0].length - a[0].length).find(([p]) => where === p || where.startsWith(p + '/'))?.[1] : undefined;
@@ -239,8 +292,8 @@ class Runner {
     if (dormant(this.def, state, parts)) fail('MODULE_DORMANT', '目标模块已休眠', pointer(parts));
     if (!parts.length) fail('ROOT_WRITE', '禁止修改根节点');
   }
-  private destroyZero(next: LogicalState, previous: LogicalState): void {
-    const graph = this.graph(next), before = this.graph(previous), doomed = new Set<string>();
+  private destroyZero(next: LogicalState, previous: LogicalState, graph: EntityGraph, before: EntityGraph): void {
+    const doomed = new Set<string>();
     for (const [pattern, rule] of Object.entries(this.def.numeric ?? {})) {
       if (!rule.destroyOnZero) continue;
       for (const found of expand(next.data, pattern)) {
@@ -283,8 +336,7 @@ class Runner {
     }
   }
   /** Runs one statement; a $createEntity returns where the new entity lives. */
-  private async statement(s: Statement, state: LogicalState, strict: boolean, notes: Feedback[], aliases: Record<string, string>): Promise<string[] | void> {
-    const graph = this.graph(state);
+  private async statement(s: Statement, state: LogicalState, strict: boolean, notes: Feedback[], aliases: Record<string, string>, graph = this.graph(state)): Promise<string[] | void> {
     if (s.op === '$createEntity') {
       let parent: string[], requested: string;
       if (s.path.startsWith('/')) {

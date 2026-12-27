@@ -40,7 +40,7 @@ await SOLVE.register(SOLVE.compileStructure(SOLVE.officialStructure), { characte
 当前变量：{{solve_toon}}
 ```
 
-开始聊天后，模型可以在同一条回复里分段写多个 `<solve_operate>` 操作块，也可以集中写在末尾。SOLVE 按出现顺序合并为一批操作，执行后更新状态栏，保留原始正文。
+开始聊天后，模型可以在同一条回复里分段写多个 `<solve_operate>` 操作块，也可以集中写在末尾。SOLVE 按出现顺序合并为一批操作，执行后更新状态栏，保留原始正文。个别块无法解析时会跳过并标明位置，其他有效块继续执行。需要一起成功或一起撤回的操作请放在同一 `$group` 中。
 
 扩展不会自动给未注册的角色卡启用 SOLVE；进入聊天时自动检测卡片自带变量（MVU / ERA / SOLVE）并询问是否使用默认结构的功能正在做，界面见设计预览。
 

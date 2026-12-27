@@ -1,4 +1,5 @@
 import { clone, fail, hash } from './json.js';
+import { captureRestorePath, materializePath } from './history-restore.js';
 import { archiveProof } from './history.js';
 import type { Archive, LogicalState } from './types.js';
 import { VerifiedHistory } from './verified-history.js';
@@ -148,6 +149,21 @@ export class IndexedDbCache {
       this.enforce(tx, [...rows.filter(item => item?.key !== key), row]);
     }));
   }
+  private async nearestSnapshot(archive: Archive, commitId: string): Promise<LogicalState | undefined> {
+    const session = this.scopedSessionId(archive.sessionId);
+    const rows = await this.single<SnapshotMetadata[]>('snapshotMetadata', 'readonly', s => s.getAll());
+    const keys = new Set(rows.filter(r => r?.sessionId === session && this.ownsMetadataRow(r)).map(r => r.key));
+    if (!keys.size) return;
+    const path = captureRestorePath(archive, commitId);
+    for (let i = path.chain.length - 2; i >= 0; i--) {
+      const ancestor = path.chain[i]!, key = this.snapshotKey(archive.sessionId, ancestor.id);
+      if (!keys.has(key)) continue;
+      const cached = await this.single<Snapshot | undefined>('snapshots', 'readonly', s => s.get(key));
+      if (cached?.commitId !== ancestor.id || cached.definitionHash !== archive.definitionHash || cached.stateHash !== ancestor.stateHash
+          || cached.proof !== await archiveProof(archive, ancestor.id) || await hash(cached.state) !== ancestor.stateHash) continue;
+      return materializePath(path, i + 1, cached.state);
+    }
+  }
   async restore(archive: Archive, commitId: string, history = this.history): Promise<LogicalState> {
     const authority = clone(archive);
     try {
@@ -166,6 +182,8 @@ export class IndexedDbCache {
         } catch { /* Bookkeeping cannot invalidate a verified restore. */ }
         this.lastRestoreSource = 'snapshot'; return clone(cached.state);
       }
+      const partial = await this.nearestSnapshot(authority, commitId);
+      if (partial) { this.lastRestoreSource = 'snapshot'; return partial; }
     } catch { /* A cache failure must not make a valid chat unrecoverable. */ }
     this.lastRestoreSource = 'archive'; return VerifiedHistory.recover(history, authority, commitId);
   }

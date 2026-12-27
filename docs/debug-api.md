@@ -2,6 +2,23 @@
 
 调试界面通过本文件的接口工作。所有正式状态修改仍走操作归档；读取和预演不会直接写聊天。
 
+## 联合写入多个命名空间
+
+内核接口 v1.1 新增 `kernel.submitTogether`。原有 `controller.submit` 不变。调用前先检查该方法是否存在，两个脚本都要绑定同一聊天的最新回复。提交时传入各自预演所用的历史编号和本次操作唯一编号，重试同一请求时沿用该编号。
+
+```js
+const id = crypto.randomUUID();
+const changes = {
+  solve: { expectedHead: solve.controller.runtime.headId, operations: { $inc: { hp: -5 } } },
+  kami: { expectedHead: kami.controller.runtime.headId, operations: { $set: { 'narrative.scene': 'gate' } } },
+};
+const result = await kernel.submitTogether(changes, id);
+```
+
+返回值按命名空间列出本次提交。各自沿用原有算子容错和 `$group` 规则，请检查每份 `feedback`。所有变更只发起一次聊天保存和回读。旧基线、不同回复、编号内容冲突或仅部分命名空间已有该编号都会被拒绝。如果写入后响应丢失，重新载入当前聊天核实，不能把联合请求拆成多个独立草稿重试。
+
+随正文生成期间，玩家提交会提示等待。单独生成变量时仍可编辑，返回结果写入前会重新检查状态及正文，旧结果不能覆盖之后的修改。
+
 ## 绑定入口
 
 原生扩展加载后使用 `SOLVE.register(definition, {characters, attach})`。`characters` 是明确绑定的角色头像文件名数组，例如 `['测试角色.png']`；`attach` 接收下方的控制器配置。页面刷新后需要作者脚本再次注册定义。已有聊天按定义指纹选取已注册版本，未绑定的新角色不自动初始化。
@@ -44,7 +61,7 @@
 
 性能阶段可能互相包含，例如adapter.save包含adapter.pack，不应把所有阶段耗时直接相加。记录不含正文、变量或作者输入；exportDebugReport同时附带这些计时和认证计数。内存检查点与IndexedDB快照分开管理，getVerificationStats().estimatedBytes只估算检查点状态的JSON字节，不是真实内存峰值。
 
-`getStatus().cache.source`只区分IndexedDB目标快照是否命中；显示archive时，仍可能复用按当前实际归档内容核对过的进程内检查点。清理IndexedDB快照不等于清理进程内认证；显式历史验证和公开restore继续完整检查，不受内存命中影响。
+`getStatus().cache.source`区分是否使用了 IndexedDB 中目标或祖先的快照；显示archive时，仍可能复用按当前实际归档内容核对过的进程内检查点。清理IndexedDB快照不等于清理进程内认证；显式历史验证和公开restore继续完整检查，不受内存命中影响。
 
 ## 酒馆助手标准变量
 
@@ -112,8 +129,19 @@ console.log(saved.feedback);
 | `validateArchive()` | 校验各个保留 HEAD，分别返回成功或具体错误和耗时 |
 | `refresh()` | 重新检查并恢复当前历史；正文变化时要求重放，不能绕过不一致检查 |
 | `replayMessage(index)` | 重算指定楼层，保留旧修订 |
-| `replayFrom(index)` | 在同一个控制器队列中逐楼重放，失败即停止 |
+| `replayFrom(index, options?)` | 按顺序计算并一次保存，支持 `signal` 和 `onProgress(done,total)` |
 | `rebuildCache()` | 清除并重建派生快照，保留待保存草稿 |
+
+控制器可以在写盘前取消计算。取消时不会改写已保存历史。修正后从原起点重试，同一页面保留最近一次取消的计算进度，超过 400 万个序列化字符则不保留。重用时核对归属、父状态、输入操作和补丁结果。相同输入与基线的下游提交也可复用，仍生成新的修订。保存失败后可用 `retryPending()` 重试整批，期间任何一楼被再次编辑都需要重新计算。
+
+```js
+const stop = new AbortController();
+await controller.replayFrom(12, {
+  signal: stop.signal,
+  onProgress(done, total) { console.log(done, total); },
+});
+// 在计算期间可从其他事件调用 stop.abort()
+```
 
 原生删除末尾楼层会恢复剩余历史；删除中间楼层需要重放后续楼层。运行中的控制器会把仍被保留修订依赖的已删楼祖先放进存活回复的归档记录。没有控制器参与的第三方删除、且祖先从聊天文件中已彻底丢失时，不能凭缓存伪造恢复成功。
 

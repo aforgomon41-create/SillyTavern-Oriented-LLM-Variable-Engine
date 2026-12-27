@@ -1,6 +1,6 @@
 # SOLVE 当前实施状态
 
-更新日期为 2026-12-20，当前版本为 **0.9.0-preview.1**（预发布），上一个公开预览版为 0.8.4-preview.2，实际发布列表以仓库 Releases 为准。协作接手和提交步骤见贡献指南。[协作指南](../CONTRIBUTING.md)
+更新日期为 2026-12-27，当前版本为 **0.9.0-preview.1**（预发布），上一个公开预览版为 0.8.4-preview.2，实际发布列表以仓库 Releases 为准。协作接手和提交步骤见贡献指南。[协作指南](../CONTRIBUTING.md)
 
 ## 当前能力
 
@@ -11,12 +11,14 @@
 | 操作指南 | 宏与 API 读取、状态条件筛选、全局与模块指南、世界书 when 表达式 |
 | 历史与保存 | JSON Patch、不可变旧修订、同楼累计变更、回复分支、恢复与重放、失败草稿与重试 |
 | 酒馆接入 | SillyTavern 1.18+ / 1.19.x 单角色聊天、按角色绑定或 `scope: 'all-chats'`、框架检测与避让、轻量原生保存对齐、无感历史自愈与平滑升级 |
-| 微内核与多命名空间 | SOLVE Kernel v1（`dist/kernel.min.js`，gzip ≤ 128 KB）与 Layer 1A 拆分、ABI v1 握手、`openNamespace` / `upgradeToFull`、四条并发红线（联合保存护栏、Swipe 单次位移、拦截/等待/隐藏按策略聚合、IndexedDB 命名空间隔离） |
+| 微内核与多命名空间 | SOLVE Kernel v1（`dist/kernel.min.js`，gzip ≤ 512 KiB）与 Layer 1A 拆分、ABI v1 握手、`openNamespace` / `upgradeToFull`、四条并发红线（联合保存护栏、Swipe 单次位移、拦截/等待/隐藏按策略聚合、IndexedDB 命名空间隔离） |
 | 调试与分发 | 状态、操作、历史、上下文和诊断工作区，原生扩展、动态导入、卡内单文件、无头 Kernel v1 与参考 Loader |
 
 作者接入说明覆盖最小定义、原子购买、多文件和世界书示例。当前调用约定与保存结构分别集中在接口和存储文档中。[作者接入](authoring.md) · [调试与恢复 API](debug-api.md) · [存储格式](storage-format.md)
 
 ## 最近完成的改动
+
+- **内核接口 v1.1** 支持多个脚本联合保存。模型多块输入会按序合并、跳过无法解析的独立块并提供位置。重放支持批量保存、进度、取消和同页继续，快照可从最近的有效祖先补算。内核压缩上限调整为 512 KiB，在线清单使用带内容摘要的脚本名。[接口用法](debug-api.md) · [本轮性能对照](performance.md)
 
 - **Kernel v1 无头微内核拆分（`feat/kernel-v1`）**：新增 `src/kernel-engine.ts`、`src/host/kernel.ts`、`src/kernel-entry.ts`、`src/kernel-loader.ts` 与 `scripts/kernel-build-plugin.mjs`；将 `UPDATE_PREFS` 迁出 `inject.ts` 至 `operator.ts`，把 `structure.ts` / `interact.ts` / `selectBgm` 留在上层 `src/index.ts`。完成 `parser.ts`、`projection.ts`（7 宏自定义前缀或 `false`）、`cache.ts`、`variables.ts`、`storage-pointers.ts`（`shiftSwipeVariables` + `rebindSwipeDeletionNamespace`）、`sillytavern.ts`、`native-save.ts`、`world-info.ts`、`controller.ts` 与 `sessions.ts` 全链路命名空间参数化；`install.ts` 改为通过 ABI v1 握手与 `upgradeToFull` 原地挂载 Layer 1A，保持 `'solve'` 旧存档与 `window.SOLVE` 零迁移兼容。`build-pages.mjs` 同步输出 `_site/latest/` 与锁主版本 `_site/kernel-v1/`。
 - dev.8 让运行时、保存适配、确认恢复和快照写入共用已验证结果。复用前核对实际 Genesis、完整祖先记录、定义身份和作者声明的摘要。
@@ -27,7 +29,7 @@
 
 ## 验证范围
 
-自动检查已扩展到 **308 项**（含 `0.9.0-preview.1` 基线 **291 项**既有测试、**7 项** Kernel v1 专项测试、**6 项** `adopt` 集合默认值平滑升级回归测试及 **4 项**删楼到 `#0`/外部脚本损毁楼层变量保存放行回归测试；`kernel.min.js` 实测 405,677 B / gzip 123,029 B，`kernel-loader.min.js` 实测 4,871 B / gzip 2,251 B）。协作基线提交前执行类型检查、全部 Node 回归、全部载体与 Kernel 构建、构建包运行和安装包校验，具体结果记录在验证文档中。[验证记录](verification.md)
+本轮内核优化通过 **329 项**自动测试，含多块容错、断点重放、祖先快照和联合保存。此前协作基线为 **308 项**（含 `0.9.0-preview.1` 基线 **291 项**既有测试、**7 项** Kernel v1 专项测试、**6 项** `adopt` 集合默认值平滑升级回归测试及 **4 项**删楼到 `#0`/外部脚本损毁楼层变量保存放行回归测试；`kernel.min.js` 实测 405,677 B / gzip 123,029 B，`kernel-loader.min.js` 实测 4,871 B / gzip 2,251 B）。协作基线提交前执行类型检查、全部 Node 回归、全部载体与 Kernel 构建、构建包运行和安装包校验，具体结果记录在验证文档中。[验证记录](verification.md)
 
 当前开发版的实机记录来自 2026-10-28，环境为独立 SillyTavern 1.19.0、Edge 156 和构造的状态及回复。已覆盖作者入口与指南回调、固定世界书恢复、千楼与五千楼提交、保存回读、刷新、缓存损坏回退及载体接管。真实模型连接的历史记录属于 0.8.x 版本。
 
@@ -44,7 +46,7 @@
 
 ## 优先接手的任务
 
-1. 减少首次打开与完整打包的耗时，评估持久化祖先检查点、分批计算和后台线程，并继续验证历史内容变化时的失效处理。
+1. 在真实浏览器中复测后台恢复、祖先快照与批量重放，继续降低聊天整包保存时的页面阻塞。
 2. 扩大性能覆盖，测量更长历史、大状态、较多回复分支、低性能设备和内存使用。
 3. 推进指南正文更新、宿主关键词触发与独立操作模型调度接入。
 4. 完成 PNG 从浏览器下载取得后的文件往返，以及当前开发版的真实模型连接复验。

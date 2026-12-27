@@ -2,6 +2,8 @@ import jsonpatch from 'fast-json-patch';
 import { assertJson, clone, fail, hash, segments } from './json.js';
 import type { Archive, Commit, Genesis, LogicalState } from './types.js';
 
+declare const __SOLVE_RESTORE_WORKER__: string | undefined;
+
 /** Internal, owned snapshot of a single ancestor path; unrelated branches are excluded. */
 export interface RestorePath {
   version: Archive['version']; sessionId: string; definitionHash: string; authoring?: Archive['authoring'];
@@ -35,6 +37,22 @@ export function pathProof(path: RestorePath, length = path.chain.length): Promis
 /** Internal only. An anchor is supplied solely after its complete prefix proof matches. */
 export async function materializePath(path: RestorePath, start = 0, anchor?: LogicalState,
   captureParent?: (state: LogicalState) => void): Promise<LogicalState> {
+  if (path.chain.length - start >= 128 && typeof __SOLVE_RESTORE_WORKER__ === 'string' && typeof Worker !== 'undefined') {
+    let url: string | undefined, worker: Worker | undefined, timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      url = URL.createObjectURL(new Blob([__SOLVE_RESTORE_WORKER__], { type: 'text/javascript' }));
+      const active = worker = new Worker(url);
+      const result = await new Promise<{ state: LogicalState; parent?: LogicalState }>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('恢复线程超时')), 120_000);
+        active.onmessage = event => event.data?.state ? resolve(event.data) : reject(new Error('后台恢复失败'));
+        active.onerror = active.onmessageerror = reject;
+        active.postMessage({ path, start, anchor, parent: !!captureParent });
+      });
+      if (result.parent) captureParent?.(result.parent);
+      return result.state;
+    } catch { /* Restricted hosts and worker failures fall back to the same verified path locally. */ }
+    finally { clearTimeout(timer); worker?.terminate(); if (url) URL.revokeObjectURL(url); }
+  }
   const genesis = path.genesis;
   let state = anchor ? { data: clone(anchor.data), engineState: clone(anchor.engineState) }
     : { data: clone(genesis.state.data), engineState: clone(genesis.state.engineState) };

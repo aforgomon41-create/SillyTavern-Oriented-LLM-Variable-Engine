@@ -10,6 +10,21 @@ async function fixture() {
 }
 const req = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
 
+test('没有末端快照时复用最近祖先，只补算后续，祖先和后续被改动都不能绕过校验', async () => {
+  const a = await fixture(), cache = new IndexedDbCache(indexedDB, name());
+  await cache.put(a.archive, a.headId, a.state);
+  const after = structuredClone(a.state); after.data.hp = 99;
+  const commit = await buildCommit(a.archive, a.headId, a.archive.commits[a.headId]!.genesisId, a.state, after,
+    { chatId: 'cache', messageId: 'next', swipeId: '0' }, [], [], {}, '');
+  a.archive.commits[commit.id] = commit;
+  assert.deepEqual(await cache.restore(a.archive, commit.id), after);
+  assert.equal(cache.lastRestoreSource, 'snapshot');
+  commit.opsDigest = 'bad';
+  await assert.rejects(cache.restore(a.archive, commit.id), /操作记录/u);
+  a.archive.commits[a.headId]!.stateHash = 'bad';
+  await assert.rejects(cache.restore(a.archive, commit.id), /结果不符/u);
+  cache.close();
+});
 test('容量按最近使用淘汰，淘汰后从事实恢复，草稿保留', async () => {
   const first = await fixture(), second = await fixture(), third = await fixture();
   const cache = new IndexedDbCache(indexedDB, name(), { maxSnapshots: 2 });
