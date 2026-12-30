@@ -54,10 +54,11 @@ export class SolveRuntime {
     if (epoch !== this.epoch || head !== this.currentHead) fail('STALE_ACTION', '恢复期间选中历史已改变');
     this.currentState = state;
   }
-  async select(headId: string): Promise<void> {
+  async select(headId: string, stillSelected?: () => boolean): Promise<void> {
     const epoch = ++this.epoch;
     const state = await (this.restoreState ? this.restoreState(this.currentArchive, headId) : VerifiedHistory.recover(this.history, this.currentArchive, headId));
     if (epoch !== this.epoch) fail('STALE_SELECTION', '选中历史已经改变');
+    if (stillSelected && !stillSelected()) return;
     this.currentHead = headId; this.currentState = state;
   }
   invalidate(clearHistory = true): void { this.epoch++; this.currentState = undefined; this.readIndex = undefined; if (clearHistory) this.history.clear(); }

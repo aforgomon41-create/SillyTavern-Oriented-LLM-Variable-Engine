@@ -381,6 +381,32 @@ test('7. 多命名空间（solve + kami）共享 MESSAGE_SWIPED 协调器：单�
   assert.equal(solveLease.controller!.getValue('@alice.hp'), 70);
   assert.equal(kamiLease.controller!.getValue('@alice.hp'), 80);
 
+  // 压缩指针经过 structuredClone 后丢失非枚举的 headId，且宿主未发 swipe 事件。
+  const choose = (index: number) => {
+    msg.swipe_id = index;
+    msg.mes = msg.swipes![index]!;
+    msg.extra = structuredClone(msg.swipe_info![index]!.extra);
+  };
+  choose(0);
+  const before = JSON.stringify(env.ctx.chat);
+  const filesBefore = structuredClone(env.files);
+  const both = [solveLease.controller!, kamiLease.controller!];
+  for (const c of both) {
+    assert.equal(c.getStatus().ready, false);
+    assert.equal(c.getStatus().busy, true, '多个读取者复用同一次恢复');
+  }
+  await Promise.all(both.map(c => c.whenIdle()));
+  for (const c of both) assert.equal(c.getStatus().ready, true);
+  assert.deepEqual(both.map(c => c.getValue('@alice.hp')), [90, 95]);
+  assert.equal(JSON.stringify(env.ctx.chat), before, '不改写回复、变量记录和候选');
+  assert.deepEqual(env.files, filesBefore, '自动对齐不写入聊天文件');
+
+  // 从没有调用 getStatus 的聊天直接开始生成，外部命名空间也必须先对齐。
+  choose(1);
+  await env.emit('start', 'normal');
+  assert.deepEqual(both.map(c => c.getValue('@alice.hp')), [70, 80]);
+  await env.emit('stop');
+
   // Switch back to swipe 0 via shared coordinator
   msg.swipe_id = 0;
   msg.mes = msg.swipes![0]!;
@@ -396,4 +422,40 @@ test('7. 多命名空间（solve + kami）共享 MESSAGE_SWIPED 协调器：单�
   await kamiLease.dispose();
   await solveLease.dispose();
   assert.equal(env.handlers.get('swipe')?.size ?? 0, 0, '释放最后一个租约后共享 swipe 监听应归零');
+});
+
+test('漏掉末楼删除通知时从本地历史恢复，切换聊天和待保存状态不能越过保护', async () => {
+  const env = makeKernelEnv('missing-delete');
+  const c = await attachSillyTavern(makeNoMutualDef(), () => env.ctx, { cache: false }, env.fetcher);
+  const add = async (delta: number) => {
+    const mes = '<solve_operate>{"$inc":{"@alice.hp":' + delta + '}}</solve_operate>';
+    env.ctx.chat.push({ mes, extra: {}, swipe_id: 0, swipes: [mes], swipe_info: [{extra:{}}], variables: [{}] });
+    await c.processMessage(env.ctx.chat.length - 1);
+  };
+  await add(-5);
+  await add(-8);
+  assert.equal(c.getValue('@alice.hp'), 87);
+  const last = env.ctx.chat.pop();
+  const oldHead = c.runtime.headId;
+  const fail = Object.getOwnPropertyDescriptor(c.runtime, 'pendingCount');
+  Object.defineProperty(c.runtime, 'pendingCount', { configurable: true, value: 1 });
+  assert.equal(c.getStatus().busy, false);
+  assert.equal(c.getStatus().ready, false);
+  assert.equal(c.runtime.headId, oldHead);
+  if (fail) Object.defineProperty(c.runtime, 'pendingCount', fail);
+  else Reflect.deleteProperty(c.runtime, 'pendingCount');
+  assert.equal(c.getStatus().busy, true);
+  env.ctx.chatId = 'elsewhere';
+  await c.whenIdle();
+  assert.equal(c.runtime.headId, oldHead, '不能恢复已切走的聊天');
+  env.ctx.chatId = 'missing-delete';
+  assert.equal(c.getStatus().busy, true);
+  env.ctx.chat.push(last);
+  await c.whenIdle();
+  assert.equal(c.runtime.headId, oldHead, '快速切回时丢弃过期恢复');
+  env.ctx.chat.pop();
+  await c.beforeRequest();
+  assert.equal(c.getStatus().ready, true);
+  assert.equal(c.getValue('@alice.hp'), 95);
+  await c.dispose();
 });

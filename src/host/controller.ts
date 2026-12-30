@@ -19,7 +19,7 @@ import jsonpatch from 'fast-json-patch';
 import { isModuleEnabled } from '../schema.js';
 import { activeVariableView, writeMessageVariableViews } from './variables.js';
 import { readToken } from './storage-tokens.js';
-import { reconcileSwipeDeletion } from './storage-pointers.js';
+import { expandPointers, reconcileSwipeDeletion } from './storage-pointers.js';
 import { verifyDefinitionSnapshot } from '../definition-snapshot.js';
 import { adoptArchive, checkAdopted, compatibleAdoption, mergeDataWithDefaults, verifyAdoption, type AdoptionMismatch } from '../adopt.js';
 import type { HostContext } from './sillytavern.js';
@@ -108,6 +108,9 @@ export class SillyTavernController {
   private processing: Promise<unknown> = Promise.resolve();
   private queued = 0;
   private swipeEpoch = 0;
+  private aligning?: Promise<void>;
+  private failedSelection?: string;
+  private lastAlignedHead?: string;
   private chatId: string;
   private generated = false;
   private generationEpoch = 0;
@@ -538,12 +541,17 @@ export class SillyTavernController {
     const fix = this.runtime.pendingCount ? '可以点输入框上方的「重试保存」' : '可以点输入框上方的「重新处理变量」或「重建」';
     try { (globalThis as any).toastr?.warning(`SOLVE 没有处理第 ${index} 楼回复里的变量操作：${why}。${fix}，详情见 魔法棒 › SOLVE 调试 › 日志。`, 'SOLVE', { timeOut: 15000 }); } catch { /* no toasts */ }
   }
-  private findParent(beforeIndex: number, archive?: import('../types.js').Archive): string {
+  private findParent(beforeIndex: number, archive?: import('../types.js').Archive, strict = false): string {
     const links = archive ? new Map(Object.values(archive.commits).map(commit => [commit.id, commit.parentId])) : this.runtime.historyLinks();
     const messages = this.context().chat, key = this.storageKey;
     let selected: string | undefined;
     for (let i = 0; i < beforeIndex; i++) {
-      const head = messages[i]?.extra?.[key]?.headId;
+      const message = messages[i];
+      const pointer = message?.extra?.[key];
+      // SillyTavern can clone the selected swipe without its non-enumerable binding fields.
+      if (message && pointer?.ref !== undefined && !pointer.headId) expandPointers([message], key);
+      const head = message?.extra?.[key]?.headId;
+      if (strict && head && !links.has(head)) fail('STORAGE_HEAD_MISMATCH', '当前回复引用的存档不在已加载的历史中');
       if (!head || !links.has(head)) continue;
       if (selected && selected !== head) {
         let cursor = links.get(head) ?? null;
@@ -561,6 +569,59 @@ export class SillyTavernController {
     if (roots.length !== 1) fail('GENESIS_SELECTION', '无法确定当前开场分支的初始状态');
     return roots[0]![0];
   }
+  /** A missed host event can leave an otherwise valid selection behind. Only select a
+   * verified local revision. Never save, discard pending work or replay operations here. */
+  private alignSelection(head: string): Promise<void> | undefined {
+    if (this.aligning) return this.aligning;
+    if (head === this.runtime.headId) return;
+    // A debugger can deliberately move the runtime for a preview while the host
+    // remains unchanged. Only recover if the host moved away from our last match.
+    if (this.lastAlignedHead !== this.runtime.headId) return;
+    const runtime = this.runtime, swipe = this.swipeEpoch, generation = this.generationEpoch;
+    const safe = () => this.ready && this.runtime === runtime && !this.generated && !this.finalizingGeneration &&
+      !this.operator && !runtime.busy && !runtime.pendingCount && !runtime.pendingHookCount &&
+      !this.pendingImportError && swipe === this.swipeEpoch && generation === this.generationEpoch;
+    if (this.busy || !safe() || this.failedSelection === head) return;
+    const matches = () => safe() && this.findParent(this.context().chat.length, undefined, true) === head;
+    // Enqueue without notifying during a synchronous status read. The normal queue
+    // completion notifies all subscribers, including non-interactive namespaces.
+    this.aligning = this.enqueue(async () => {
+      if (!matches() || runtime.headId === head) return;
+      const commit = runtime.getCommit(head);
+      const message = this.context().chat.findLast(m => m.extra?.[this.storageKey]?.headId === head);
+      if (!commit || !message || runtime.headFor(commit.binding) !== head) {
+        fail('STATE_NOT_ALIGNED', '当前回复缺少可验证的存档，请重新读取历史');
+      }
+      const pointer = message.extra![this.storageKey];
+      if (pointer.messageId !== commit.binding.messageId || pointer.swipeId !== commit.binding.swipeId ||
+          pointer.nativeIndex !== (message.swipe_id ?? 0)) {
+        fail('STORAGE_HEAD_MISMATCH', '当前回复与存档绑定不一致');
+      }
+      if (this.blockTags !== false && commit.textDigest !== await hash(message.mes) &&
+          !operationsMatchCommit(message.mes, commit, this.blockTags)) {
+        fail('REPLAY_REQUIRED', '当前回复的变量操作已变化，请重放历史');
+      }
+      if (!matches()) return;
+      await runtime.select(head, matches);
+      if (runtime.headId === head && matches()) {
+        this.failedSelection = undefined;
+        this.journal.add('info', 'SELECTION_RESTORED', '已恢复当前选中的回复，无需重放');
+      }
+    }, false).catch(() => {
+      if (safe()) this.failedSelection = head;
+    }).finally(() => {
+      this.aligning = undefined;
+      if (this.ready && runtime === this.runtime && runtime.headId !== head && this.failedSelection !== head) this.notify();
+    });
+    return this.aligning;
+  }
+  private checkSelection(): Promise<void> | undefined {
+    if (!this.ready || !this.runtime) return;
+    if (this.aligning) return this.aligning;
+    if (this.busy || this.generated) return;
+    try { return this.alignSelection(this.findParent(this.context().chat.length, undefined, true)); }
+    catch { return; } // Real branch conflicts remain visible through getStatus / requestProblem.
+  }
   private listen(event: string, fn: (...args: any[]) => unknown, last = false): void {
     const ctx = this.context(), name = ctx.eventTypes?.[event];
     if (!name || !ctx.eventSource) return;
@@ -576,8 +637,12 @@ export class SillyTavernController {
       this.operator?.abort(); this.adapter.invalidate(); this.runtime.invalidate();
       this.record('CHAT_CHANGED', this.reason);
     });
-    this.listen('GENERATION_STARTED', (type, _options, dryRun) => {
+    this.listen('GENERATION_STARTED', async (type, _options, dryRun) => {
       if (dryRun || !this.ready || type === 'quiet' || type === 'impersonate') return;
+      const epoch = this.generationEpoch;
+      const alignment = this.checkSelection();
+      if (alignment) await alignment;
+      if (!this.ready || epoch !== this.generationEpoch) return;
       if (this.blockTags === false && this.mode() === 'in-band') return;
       this.releaseGeneration?.(); this.generationEpoch++; this.finalizingGeneration = false;
       const ctx = this.context();
@@ -755,6 +820,8 @@ export class SillyTavernController {
   }
   /** fromFetch: the fetch guard also sees the operator model's own request, which must not wait for itself. */
   async beforeRequest(fromFetch = true): Promise<void> {
+    const alignment = this.checkSelection();
+    if (alignment && this.waitBeforeRequest) await alignment;
     if (this.waitBeforeRequest && this.busy && !(fromFetch && this.operator) && !this.options.allowRequestsDuringOperatorBusy) {
       this.record('REQUEST_WAITING', 'SOLVE 正在保存或更新变量，请求稍等后发送');
       if (!await this.whenIdle()) this.record('REQUEST_WAITING', '等待超过 60 秒，请求照常发送', 'warning');
@@ -858,8 +925,8 @@ export class SillyTavernController {
     } : undefined;
     return this.persist(() => this.runtime.submit({ actionId, kind: 'operations', source: 'model', operations, ...(authorInputs ? { authorInputs } : {}) }, binding, finalText, this.blockTags === false ? {} : { sourceText: text! }));
   }
-  private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    this.queued++; this.notify();
+  private enqueue<T>(task: () => Promise<T>, announce = true): Promise<T> {
+    this.queued++; if (announce) this.notify();
     const promise = this.processing.then(() => { this.assertBound(); return task(); }).catch(error => { this.report(error); throw error; });
     const settled = promise.finally(() => { this.queued--; this.notify(); });
     this.processing = settled.catch(() => undefined);
@@ -1260,7 +1327,17 @@ export class SillyTavernController {
   getStatus() {
     let aligned = this.ready, reason = this.ready ? '' : this.reason;
     if (aligned && this.runtime) {
-      try { if (this.findParent(this.context().chat.length) !== this.runtime.headId) { aligned = false; reason = '选中历史尚未对齐，请重放后续楼层'; } }
+      try {
+        const head = this.findParent(this.context().chat.length, undefined, true);
+        if (head !== this.runtime.headId) {
+          aligned = false;
+          reason = '选中历史尚未对齐，请重放后续楼层';
+          void this.alignSelection(head);
+        } else {
+          this.lastAlignedHead = head;
+          if (!this.busy) this.failedSelection = undefined;
+        }
+      }
       catch (error) { aligned = false; reason = describeError(error).message; }
     }
     return {
