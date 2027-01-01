@@ -1,6 +1,6 @@
 # SOLVE · 酒馆变量引擎
 
-**SOLVE 0.10.1** 为 SillyTavern 1.19.x 的单角色聊天管理变量。角色卡或预设作者定义要记录的内容，模型在回复里写出变化，SOLVE 校验、执行并保存结果。
+**SOLVE 0.10.2** 为 SillyTavern 1.19.x 的单角色聊天管理变量。角色卡或预设作者定义要记录的内容，模型在回复里写出变化，SOLVE 校验、执行并保存结果。
 
 [下载正式版](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/latest) · [在线加载](https://aforgomon41-create.github.io/SillyTavern-Oriented-LLM-Variable-Engine/) · [作者指南](docs/authoring.md) · [接口文档](docs/debug-api.md) · [MIT 许可](LICENSE)
 

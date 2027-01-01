@@ -45,7 +45,7 @@ const result = await kernel.submitTogether(changes, id);
 
 也可用 `SOLVE.attach(definition, options)` 手动绑定当前聊天。`SOLVE.controller` 未绑定时为 undefined。用 `SOLVE.sessions.subscribe(listener)` 观察变化，`SOLVE.detach()` 停止自动绑定并释放实例，`SOLVE.uninstall()` 卸下运行时。
 
-当前源码在 0.10.1 的注册方式上补充了两个选择方法。新聊天处于 `unbound` 时先看 `reason`，确认角色和作者脚本是否匹配。`choose` 表示有可选结构，`off` 表示已停用。全局注册不会自动接管无关角色。没有内置选择弹窗，作者可以在自己的脚本里提供选择入口。
+0.10.2 新增了两个选择方法。新聊天处于 `unbound` 时先看 `reason`，确认角色和作者脚本是否匹配。`choose` 表示有可选结构，`off` 表示已停用。全局注册不会自动接管无关角色。没有内置选择弹窗，作者可以在自己的脚本里提供选择入口。
 
 ```js
 const status = SOLVE.sessions.getStatus();
