@@ -1,7 +1,9 @@
 # SOLVE · SillyTavern-Oriented-LLM-Variable-Engine
 
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-365c49.svg)](LICENSE)
-[![Version: 0.9.0-preview.2](https://img.shields.io/badge/Version-0.9.0--preview.2-647063.svg)](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0-preview.2)
+[![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-647063.svg)](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0)
+
+本项目以 **SOLVE Kernel v1** 为主。预设、脚本和角色卡作者可以直接使用[独立内核包](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/download/v0.9.0/SOLVE-kernel-0.9.0.zip)，或通过[在线加载器](docs/kernel-components.md)接入。使用预设自带的 SOLVE 时，请按预设说明安装。需要现成状态栏和调试台的玩家可选下方的完整版。
 
 面向 **SillyTavern 1.19.x 单角色聊天**的结构化变量引擎。模型在回复里输出 JSON 操作，引擎按数据结构校验并执行，结果随聊天保存，删楼、切换回复、分支都能准确回到对应状态。玩家在状态栏里查看和修改变量，作者用声明式的数据结构描述字段、规则和状态栏布局。
 
@@ -11,11 +13,11 @@
 | --- | --- |
 | ![社交页](docs/images/statusbar-desktop-social.jpg) | ![手机角色页](docs/images/statusbar-mobile-role.jpg) |
 
-当前版本 **0.9.0-preview.2**（预发布）。截图为本机酒馆实际页面，使用官方数据结构和示例数据。界面设计预览（含进入聊天检测等尚未接入酒馆的部分）：[设计预览](https://aforgomon41-create.github.io/sillytavern-kami-preset/solve/preview/)。
+当前版本 **0.9.0**（正式版）。截图为本机酒馆实际页面，使用官方数据结构和示例数据。界面设计预览（含进入聊天检测等尚未接入酒馆的部分）：[设计预览](https://aforgomon41-create.github.io/sillytavern-kami-preset/solve/preview/)。
 
 ## 安装
 
-1. 从 [Releases](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0-preview.2) 下载 `SOLVE-native-0.9.0-preview.2.zip`。
+1. 从 [Releases](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0) 下载 `SOLVE-native-0.9.0.zip`。
 2. 解压到酒馆的第三方扩展目录 `public/scripts/extensions/third-party/`，得到独立的 `solve/` 文件夹，`manifest.json` 直接位于其中。
 3. 重载酒馆，左下角魔法棒菜单里出现 **SOLVE 设置**、**SOLVE 调试**、**SOLVE 结构制作** 三个入口。
 
@@ -124,7 +126,7 @@ readonly/internal 是披露策略，不是写权限。`@` 只标记投影中的�
 | 聊天变量 | `solve.data` / `solve.engineState` | 当前已确认的数据快照与引擎状态 |
 | 聊天变量 | `solve.headId` / `solve.stateHash` / `solve.ready` | 快照对应提交、校验值和是否可用于当前聊天 |
 
-切换回复会同步活跃快照；预演不写入。保存失败时保留上次确认状态，`ready` 标为 false。楼层格式为 3，JSON Patch 是唯一正式变更格式；旧聊天自动无损迁移。请通过操作 API 修改正式状态，脚本读取方式见 [调试 API](docs/debug-api.md#酒馆助手标准变量)。
+切换回复会同步活跃快照；预演不写入。保存失败时保留上次确认状态，`ready` 标为 false。楼层默认格式为 3，也可在所有设备升级后选择[精简格式 4](docs/storage-format.md)，JSON Patch 是唯一正式变更格式；旧聊天自动无损迁移。请通过操作 API 修改正式状态，脚本读取方式见 [调试 API](docs/debug-api.md#酒馆助手标准变量)。
 
 ## 开发
 

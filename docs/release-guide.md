@@ -1,6 +1,6 @@
-# 预览交付与复现
+# 正式交付与复现
 
-当前版本为 0.9.0-preview.2（预发布），上一个公开预览版为 0.9.0-preview.1。开发版产物和已发布附件分开保存。本地接口边界检查通过不代表全部页面验收完成，真实页面证据和范围见 acceptance-release-plan.md 和 verification.md。JSON Patch 是唯一正式变更格式。
+当前版本为 0.9.0（正式版），上一个公开预览版为 0.9.0-preview.2。开发版产物和已发布附件分开保存。本地接口边界检查通过不代表全部页面验收完成，真实页面证据和范围见 acceptance-release-plan.md 和 verification.md。JSON Patch 是唯一正式变更格式。
 
 ## 构建与打包
 
@@ -17,13 +17,14 @@ npm run test:release
 
 | 文件 | 用途 |
 | --- | --- |
+| SOLVE-kernel-版本.zip | 预设与脚本作者使用的内核、加载器、校验清单、许可与源码，入口说明见 [内核组件清单](kernel-components.md) |
 | SOLVE-native-版本.zip | 解压 solve 文件夹到酒馆自定义扩展目录，manifest.json 位于该文件夹根部 |
 | SOLVE-dynamic-版本.zip | 将 solve 全目录托管到 HTTP(S)，作者脚本导入 dynamic.js（只用官方数据结构时导入 auto.js） |
 | SOLVE-embedded-版本.zip | 酒馆助手脚本 JSON、完整内嵌引擎及作者入门定义 |
 | SOLVE-source-版本.zip | 此次实际源码、锁文件、构建脚本、测试和文档 |
 | release.json / SHA256SUMS.txt | 版本、文件大小和 SHA256 校验；远程发布状态不由打包命令推定 |
 
-每种分发包内部均附带相同的 SOURCE_CODE.zip 及其校验值。项目仓库页脚只标注为“项目源码”，不再假设尚未发布的版本标签已经存在。预览源代码以随包归档为准。
+每种分发包内部均附带相同的 SOURCE_CODE.zip 及其校验值。项目仓库页脚只标注为“项目源码”，不再假设尚未发布的版本标签已经存在。对应源代码以随包归档为准。
 
 三种运行分发使用相同的引擎/UI 构建文件；原生和动态包共享 solve 目录布局。内嵌脚本 JSON 是只含 hp 的入门例子，正式作者应替换定义；导入前停用旧版本脚本，避免版本冲突。包内不包含本机验收 HUD、测试角色身份、聊天、个人连接配置、node_modules 或日志。
 
