@@ -1,3 +1,4 @@
+import { randomId, sha256Hex } from './portable-crypto.js';
 import type { Json } from './types.js';
 
 export class SolveError extends Error {
@@ -56,10 +57,9 @@ export function canonical(value: unknown): string {
 }
 export async function hash(value: unknown): Promise<string> {
   const bytes = new TextEncoder().encode(canonical(value));
-  const result = await crypto.subtle.digest('SHA-256', bytes);
-  return 'sha256:' + Array.from(new Uint8Array(result), b => b.toString(16).padStart(2, '0')).join('');
+  return 'sha256:' + await sha256Hex(bytes);
 }
-export const id = (prefix: string): string => `${prefix}_${crypto.randomUUID()}`;
+export const id = (prefix: string): string => `${prefix}_${randomId()}`;
 export function pointer(parts: string[]): string { return parts.length ? '/' + parts.map(s => s.replace(/~/g, '~0').replace(/\//g, '~1')).join('/') : ''; }
 export function segments(path: string): string[] {
   if (path === '') return [];

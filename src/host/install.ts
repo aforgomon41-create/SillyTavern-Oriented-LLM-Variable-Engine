@@ -1,3 +1,4 @@
+import { randomId } from '../portable-crypto.js';
 import * as engine from '../index.js';
 import type { SolveSessionManager } from './sessions.js';
 import { hideOperationBlocks } from './controller.js';
@@ -216,7 +217,7 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { native?: bo
     injection() { return injection?.report(); },
     use(options: { kind: Exclude<Carrier, 'native'> }) {
       mountHost();
-      const owner = `card:${scope.crypto.randomUUID()}`;
+      const owner = `card:${randomId(scope.crypto)}`;
       providers.set(owner, options.kind);
       if (!carrierSource && options.kind === 'embedded') carrierSource = `embedded:${engine.VERSION}`;
       let disposed = false;

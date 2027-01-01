@@ -1,3 +1,4 @@
+import { signRelease } from './sign-kernel.mjs';
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, rm, readFile, readdir, writeFile } from 'node:fs/promises';
@@ -71,6 +72,26 @@ if (loaderGzipBytes > loaderLimit) {
   throw new Error(`dist/kernel-loader.min.js gzip 体积超出预算：${loaderGzipBytes} B > ${loaderLimit} B（未压缩 ${loaderBuf.length} B）`);
 }
 console.log(`Kernel v1：kernel.min.js ${kernelBuf.length} B（gzip ${kernelGzipBytes} B / 上限 ${kernelLimit} B），kernel-loader.min.js ${loaderBuf.length} B（gzip ${loaderGzipBytes} B）。`);
+// The self-contained preset entry has no online bootstrap or external imports.
+const pinnedKey = process.env.SOLVE_KERNEL_PUBLIC_KEY || '';
+const kernelManifest = JSON.parse(await readFile('dist/kernel-manifest.json', 'utf8'));
+let publicKey = pinnedKey;
+if (process.env.SOLVE_KERNEL_SIGNING_KEY) {
+  const signed = signRelease(kernelManifest, process.env.SOLVE_KERNEL_SIGNING_KEY, pinnedKey);
+  publicKey = signed.publicKey;
+  kernelManifest.signature = signed.signature;
+  await writeFile('dist/kernel-manifest.json', JSON.stringify(kernelManifest, null, 2) + '\n');
+}
+if (publicKey && !/^[A-Za-z0-9+/]{43}=$/.test(publicKey)) throw Error('Invalid SOLVE_KERNEL_PUBLIC_KEY');
+const offline = await browserBuild({
+  entryPoints: ['src/kernel-offline.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022',
+  outfile: 'dist/kernel-offline.min.js', minify: true,
+  define: { __SOLVE_OFFLINE_KERNEL__: JSON.stringify({
+    manifest: { ...kernelManifest, generatedAt: '' }, gzipBase64: gzipSync(kernelBuf).toString('base64'), publicKey,
+  }) },
+});
+if (Object.values(offline.metafile.outputs).some(output => output.imports.length)) throw Error('Offline loader has external imports');
+console.log('离线内核包（含加载器）', (await readFile('dist/kernel-offline.min.js')).length, 'B');
 await browserBuild({ entryPoints: ['src/index.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/solve.js', sourcemap: true });
 await browserBuild({ entryPoints: ['src/host/index.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/sillytavern.js', sourcemap: true });
 await browserBuild({ entryPoints: ['src/extension.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/index.js', sourcemap: true });

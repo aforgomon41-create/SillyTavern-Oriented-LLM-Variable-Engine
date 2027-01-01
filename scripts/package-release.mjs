@@ -26,7 +26,7 @@ for (const name of (await readdir('.')).filter(name => name.startsWith('SOLVE_')
 const sourcePrefix = `SOLVE-source-${version}/`;
 const sourceZip = createZip([...source].map(([name, data]) => [sourcePrefix + name, data]));
 const sourceNotice = Buffer.from(`# SOLVE ${version} 对应源码\n\n本包附带 [SOURCE_CODE.zip](SOURCE_CODE.zip)，其 SHA256 为 ${digest(sourceZip)}。解压后运行 npm ci、npm run check:portable。\n\n该归档包含本次构建的实际源码、锁文件、构建脚本、测试与文档；项目仓库为 https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine 。远程版本标签和发布状态见 release.json/交付说明，未发布时不以仓库首页代替本归档。\n\n许可：MIT。保留 LICENSE、NOTICE、THIRD_PARTY_NOTICES.txt。\n`);
-const names = ['manifest.json', 'index.js', 'solve.js', 'sillytavern.js', 'runtime.js', 'dynamic.js', 'embedded.js', 'kernel.min.js', 'kernel-manifest.json', 'kernel-loader.min.js', 'README.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt'];
+const names = ['manifest.json', 'index.js', 'solve.js', 'sillytavern.js', 'runtime.js', 'dynamic.js', 'embedded.js', 'kernel.min.js', 'kernel-manifest.json', 'kernel-loader.min.js', 'kernel-offline.min.js', 'README.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt'];
 for (const name of names) runtime.set(name, await read('dist/' + name));
 for (const name of (await readdir('dist')).filter(name => name.endsWith('.map'))) runtime.set(name, await read('dist/' + name));
 const docs = new Map(); await collect('dist/docs', docs);
@@ -42,7 +42,7 @@ const channel = 'release';
 const status = Buffer.from(`# SOLVE ${version}\n\n当前为正式版。安装前备份聊天；三种载体需统一版本。\n\n`);
 runtime.set('INSTALL.md', Buffer.concat([status, Buffer.from('原生：解压后将 solve 文件夹放入酒馆自定义扩展目录，manifest.json 必须直接位于 solve 下，再重载酒馆。\n动态：将 solve 文件夹全部托管到 HTTP(S)，导入其 dynamic.js 并注册作者定义。\n对应源码随包附在 SOURCE_CODE.zip；不要单独复制一个入口文件。\n') ]));
 embedded.set('INSTALL.md', Buffer.concat([status, Buffer.from('需要酒馆助手。在独立角色卡脚本中导入 tavern-helper-script.json，或粘贴 embedded.js 全文，随后由作者注册自己的变量定义。此脚本不会自动绑定数据结构。\n此方式内含变量引擎；对应源码在 SOURCE_CODE.zip。\n') ]));
-const kernel = new Map(['kernel.min.js', 'kernel-loader.min.js', 'kernel-manifest.json', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt', 'SOURCE_CODE.zip', 'SOURCE_CODE.md']
+const kernel = new Map(['kernel.min.js', 'kernel-loader.min.js', 'kernel-offline.min.js', 'kernel-manifest.json', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt', 'SOURCE_CODE.zip', 'SOURCE_CODE.md']
   .map(name => ['kernel-v1/' + name, runtime.get(name)]));
 kernel.set('kernel-v1/INSTALL.md', Buffer.concat([status, await read('docs/kernel-components.md')]));
 const prefix = entries => [...entries].map(([name, data]) => ['solve/' + name, data]);

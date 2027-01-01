@@ -1,3 +1,4 @@
+import { randomId } from '../portable-crypto.js';
 import * as engine from '../kernel-engine.js';
 import { SolveSessionManager } from './sessions.js';
 import { SillyTavernController } from './controller.js';
@@ -30,6 +31,7 @@ export interface KernelManifest {
   generatedAt: string;
   commit?: string;
   shortCommit?: string;
+  signature?: string;
 }
 
 export interface NamespaceOptions {
@@ -141,9 +143,7 @@ function blockTagNames(tags: NamespaceBlockTags | false): string[] {
 }
 
 function generateUuid(scope: any): string {
-  const c = scope?.crypto ?? globalThis.crypto;
-  if (typeof c?.randomUUID === 'function') return c.randomUUID();
-  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+  return randomId(scope?.crypto);
 }
 
 const GENERATE_ROUTE_RE = /^\/api\/(?:backends\/(?:chat-completions|text-completions)|novelai|horde|kobold)\/generate(?:\/|$)/u;

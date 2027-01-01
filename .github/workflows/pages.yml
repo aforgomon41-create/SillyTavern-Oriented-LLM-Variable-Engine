@@ -40,7 +40,15 @@ jobs:
           node-version: '22'
           cache: npm
       - if: steps.release.outputs.stable == 'true'
+        env:
+          SOLVE_KERNEL_PUBLIC_KEY: ${{ vars.SOLVE_KERNEL_PUBLIC_KEY }}
         run: npm ci --no-audit --no-fund && npm run build:pages
+      - name: Sign kernel manifests if configured
+        if: steps.release.outputs.stable == 'true'
+        env:
+          SOLVE_KERNEL_PUBLIC_KEY: ${{ vars.SOLVE_KERNEL_PUBLIC_KEY }}
+          SOLVE_KERNEL_SIGNING_KEY: ${{ secrets.SOLVE_KERNEL_SIGNING_KEY }}
+        run: node scripts/sign-kernel.mjs
       - uses: actions/upload-pages-artifact@v5
         if: steps.release.outputs.stable == 'true'
         with:
@@ -82,6 +90,6 @@ jobs:
           git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" +HEAD:refs/tags/gh-pages
       - name: Refresh jsDelivr
         run: |
-          for f in latest/{dynamic.js,runtime.js} {latest,kernel-v1}/{version.json,kernel.min.js,kernel-manifest.json,kernel-loader.min.js,LICENSE,NOTICE,SOURCE_CODE.md,THIRD_PARTY_NOTICES.txt} index.html; do
+          for f in latest/{dynamic.js,runtime.js} {latest,kernel-v1}/{version.json,kernel.min.js,kernel-manifest.json,kernel-loader.min.js,kernel-offline.min.js,LICENSE,NOTICE,SOURCE_CODE.md,THIRD_PARTY_NOTICES.txt} index.html; do
             curl --max-time 15 -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/$f" >/dev/null || echo "::warning::Cache purge failed for $f"
           done

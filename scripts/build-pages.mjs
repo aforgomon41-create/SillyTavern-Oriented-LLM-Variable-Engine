@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const version = pkg.version;
-const required = ['dist/dynamic.js', 'dist/runtime.js', 'dist/kernel.min.js', 'dist/kernel-manifest.json', 'dist/kernel-loader.min.js'];
+const required = ['dist/dynamic.js', 'dist/runtime.js', 'dist/kernel.min.js', 'dist/kernel-manifest.json', 'dist/kernel-loader.min.js', 'dist/kernel-offline.min.js'];
 for (const file of required) {
   if (!existsSync(file)) throw new Error(`缺少构建产物 ${file}，请先执行 npm run build`);
 }
@@ -42,7 +42,7 @@ await writeFile(`${latestDir}/version.json`, meta);
 // Major-version-locked Kernel v1 channel for external consumers such as presets.
 const kernelDir = `${siteDir}/kernel-v1`;
 await mkdir(kernelDir, { recursive: true });
-for (const file of ['kernel.min.js', 'kernel-manifest.json', 'kernel-loader.min.js', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt', 'SOURCE_CODE.md']) {
+for (const file of ['kernel.min.js', 'kernel-manifest.json', 'kernel-loader.min.js', 'kernel-offline.min.js', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt', 'SOURCE_CODE.md']) {
   if (existsSync(`dist/${file}`)) await cp(`dist/${file}`, `${kernelDir}/${file}`);
 }
 await writeFile(`${kernelDir}/version.json`, meta);

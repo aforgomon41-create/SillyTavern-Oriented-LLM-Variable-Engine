@@ -30,13 +30,14 @@ for (const item of manifest.artifacts) {
   assert.deepEqual(entries.get(root + 'SOURCE_CODE.zip'), source);
   for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt', 'INSTALL.md', 'SOURCE_CODE.md']) assert.ok(entries.has(root + name), name);
   if (root === 'kernel-v1/') {
+    assert.deepEqual(entries.get(root + 'kernel-offline.min.js'), await readFile('dist/kernel-offline.min.js'));
     const kernel = entries.get(root + 'kernel.min.js');
     const meta = JSON.parse(entries.get(root + 'kernel-manifest.json'));
     assert.equal(meta.version, version); assert.equal(meta.abiVersion, 1);
     assert.equal(meta.url, 'kernel.min.js'); assert.equal(meta.bytes, kernel.length); assert.equal(meta.sha256, hash(kernel));
     assert.deepEqual(kernel, await readFile('dist/kernel.min.js'));
     assert.deepEqual(entries.get(root + 'kernel-loader.min.js'), await readFile('dist/kernel-loader.min.js'));
-    assert.deepEqual([...entries.keys()].filter(key => key.endsWith('.js')).sort(), ['kernel-v1/kernel-loader.min.js', 'kernel-v1/kernel.min.js']);
+    assert.deepEqual([...entries.keys()].filter(key => key.endsWith('.js')).sort(), ['kernel-v1/kernel-loader.min.js', 'kernel-v1/kernel-offline.min.js', 'kernel-v1/kernel.min.js']);
   } else if (!root) {
     const script = JSON.parse(entries.get('tavern-helper-script.json').toString('utf8'));
     assert.equal(script.content, entries.get('embedded.js').toString('utf8'));

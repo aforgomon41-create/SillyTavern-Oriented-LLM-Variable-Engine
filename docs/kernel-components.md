@@ -27,6 +27,38 @@ console.log(kernel.version, kernel.abiVersion, kernel.abiMinor, kernel.listNames
 
 默认继续写格式 3。只有所有设备均已更新到支持格式 4 的版本，才建议显式开启 `storageVersion: 4`。升级前请备份聊天。
 
+## 预设内置离线内核（未发布）
+
+将构建产物 `kernel-offline.min.js` 作为本地 ES 模块随预设一起打包。它已经含有一份 Gzip 压缩的内核，不需要额外下载加载器、解压库或内核文件。请保留许可及第三方声明。原来的 `kernel-loader.min.js` 适用于 HTTPS 在线加载，入口函数保持兼容。两种入口共用宿主页的单一内核与加载锁，建议由预设先启动离线入口。
+
+```js
+import { loadSolveKernel, getKernelHealth, getKernelUpdateStatus } from './kernel-offline.min.js';
+
+const kernel = await loadSolveKernel({ minAbiMinor: 1, cacheTimeoutMs: 500 });
+const lease = kernel.openNamespace('my_story', { scope: 'all-chats' });
+// definition 为作者自己的定义
+await lease.sessions.register(definition, { characters: [] });
+await lease.sessions.settled();
+const health = getKernelHealth(window, lease);
+if (health.chatReady) console.log(lease.controller.getRevision());
+else console.warn(health.reason);
+console.log(getKernelUpdateStatus());
+// 脚本卸载时调用 await lease.dispose()
+```
+
+在酒馆助手 iframe 中把上例的 window 换为宿主页，或传 undefined 自动寻找。诊断返回的 kernelReady 表示内核已提供必要接口，chatReady 表示选中的聊天与控制器已对齐。提交前还需确认没有待处理草稿、生成或保存冲突，不能靠内核版本判断历史是否可写。没有匹配原定义时请先重新注册原定义。
+
+### 启动、更新与回退
+
+- 首次离线或浏览器缓存受阻时用内置版。当前页面已有兼容内核时复用它，不抢占其他脚本的会话。主版本不匹配时拒绝替换。已有实例的加载来源、更新计划由最初的加载方管理。
+- 正式版按三段数字比较。已配置公钥时，优先尝试通过签名、长度、摘要及接口校验的更新。文件损坏可重下，启动失败的候选按摘要隔离，保留上一可用版。若模块已注册了异常全局实例，当前页停止，刷新后再回退。聊天本身的错误不会隔离内核。
+- 本地数据库默认名为 solve-kernel-loader-cache。轻量入口沿用 kernel-v1，离线入口按发布公钥另存，以免把旧的未签名文件当成可信更新。只保留当前版、上一版和待验证版，内置文件随预设保留。清除站点数据会丢失下载的缓存和未保存草稿，不建议作为排障步骤。
+- 配置公钥后，启动成功即后台检查，默认每 6 小时复查，恢复网络时补查，回前台时检查是否到期。失败自动退避。相同或较旧版本只读清单。更新成功不会改动正在使用的内核，下次创建新页面实例时启用。
+- 可传 sources 指定镜像目录，timeoutMs 限制网络请求和正文读取，updateIntervalMs 设为 0 可关闭自动检查。checkKernelUpdate() 主动检查并返回状态，stopKernelUpdates() 停止当前加载器的计划。只在确认该加载器不再服务其他脚本时停止。已有内核复用时本加载器可能没有更新状态。
+- 使用局域网 HTTP 时，缺少原生摘要接口会使用打包的 SHA-256 实现。UUID 从 getRandomValues 生成。没有安全随机源将明确报错。不会改写宿主 crypto 或放宽旧档校验。
+
+部署签名见[交付指南](release-guide.md)。未配置可信公钥时仍可使用内置版，不自动执行远程更新。此功能不提供断网模型调用，也不替代酒馆本身的聊天存储。
+
 ## 内核实际包含什么
 
 接口版本为 1.1，主版本通道仍为 kernel-v1。
