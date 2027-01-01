@@ -71,6 +71,22 @@ export function reconcileSwipeDeletion(messages: HostMessage[], archive: Archive
   rebindSwipeDeletionNamespace(shifted.message, archive, event, storageKey, shifted.previous);
 }
 
+// A streamed reroll can copy a previous candidate's compact reference into
+// swipe_info while the message already owns a new, uncommitted identity.
+// Only ignore the redundant copy when it cannot own any formal record.
+function copiedEmptySwipe(message: HostMessage, key: string, slot: number, extra?: Record<string, any>): boolean {
+  const active = message.extra?.[key], copy = extra?.[key], count = message.swipes?.length;
+  return !!count && slot === message.swipe_id && slot >= 0 && slot < count
+    && message.swipes?.[slot] === message.mes && message.swipe_info?.length === count
+    && extra === message.swipe_info[slot]?.extra && extra !== message.extra
+    && !!active?.messageId && !!active.swipeId && active.nativeIndex === slot
+    && !active.ref && !active.headId && !active.commits
+    && Number.isInteger(copy?.index) && copy.index >= 0 && copy.index < slot
+    && Object.keys(copy).every(k => k === 'ref' || k === 'index')
+    && Array.isArray(message.variables) && message.variables.length === count
+    && message.variables.every((v: Record<string, unknown> | null) => v?.[key] == null);
+}
+
 /** Hydrate only host identity pointers; persisted floor records stay compact and readable. */
 export function expandPointers(messages: HostMessage[], storageKey = 'solve'): void {
   for (const message of messages) {
@@ -97,7 +113,7 @@ export function expandPointers(messages: HostMessage[], storageKey = 'solve'): v
           if (found >= 0) {
             resolvedIndex = found;
             floor = message.variables![found]![storageKey];
-          } else if (!isActive) {
+          } else if (!isActive || copiedEmptySwipe(message, storageKey, slotIndex, extra)) {
             delete extra![storageKey];
             continue;
           } else {
