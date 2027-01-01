@@ -80,7 +80,7 @@ function isGreetingSwipeRemoval(previous: HostMessage, next: HostMessage, key: s
 
 /** Keep ancestors of surviving revisions when a native deletion removes their original carrier. */
 export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[], storageKey = 'solve', affectedHeads?: Set<string>): boolean {
-  const extras = messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s.extra)]).filter(e => e?.[storageKey]);
+  const extras = messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s?.extra)]).filter(e => e?.[storageKey]);
   const owners = new Set(extras.map(e => headKey(e![storageKey])));
   const grouped = commitsByOwner(archive), nearest = new Map<string, string | null>(), orphanNext = new Map<string, string | null>();
   // Memoize only within this call. Each reachable parent edge is checked once;
@@ -123,16 +123,16 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
   if (base.version !== '0.5' || !base.sessionId || !base.geneses || (!base.heads && storage?.version !== 3 && storage?.version !== 4)) fail('ARCHIVE_INVALID', `聊天中的 ${storageKey} 元数据无效`);
   if (storage && ![2, 3, 4].includes(storage.version)) fail('STORAGE_VERSION', '不支持此楼层存储版本，请更新SOLVE');
   if (storage?.version === 3 || storage?.version === 4) {
-    // Expansion replaces pointers on extra only. readFloor already detaches the returned data.
+    // Detach pointers for read-only inspection. Slot realignment uses a separate array.
     messages = messages.map(m => ({ ...m, extra: { ...m.extra },
       swipe_info: m.swipe_info?.map(info => ({ ...info, extra: { ...info?.extra } })) }));
-    expandPointers(messages, storageKey);
+    expandPointers(messages, storageKey, storage);
     base.geneses = readGeneses(base.geneses, base.definitionHash); base.heads = {};
   }
   const archive: Archive = { ...base, commits: {}, heads: {} };
   const owners = new Set<string>();
   for (const message of messages) {
-    const extras = [message.extra, ...(message.swipe_info ?? []).map(info => info.extra)];
+    const extras = [message.extra, ...(message.swipe_info ?? []).map(info => info?.extra)];
     for (const extra of extras) {
       const saved: SwipeArchive | undefined = extra?.[storageKey];
       if (!saved) continue;
@@ -184,6 +184,7 @@ function covers(next: Archive | undefined, disk: Archive | undefined, ours: Read
   return headMismatch ? `有 ${headMismatch} 个分支头已在别处切换` : undefined;
 }
 export class SillyTavern119Adapter implements ArchiveAdapter {
+  private readonly targets = new WeakMap<Binding, number>();
   private generation = id('generation');
   private baseline?: string | null;
   private nativeBaseline?: string | null;
@@ -213,7 +214,6 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   }
   private ctx(): HostContext {
     const ctx = this.context();
-    if ([3, 4].includes(ctx.chatMetadata[this.storageKey]?.storage?.version)) expandPointers(ctx.chat, this.storageKey);
     if (ctx.groupId != null) fail('GROUP_CHAT_UNSUPPORTED', 'SOLVE首版只支持单角色聊天');
     if (!ctx.chatId || ctx.characterId === undefined || !(ctx.characters as Record<string, any>)[String(ctx.characterId)]) fail('NO_CHAT', '请先打开单角色聊天');
     return ctx;
@@ -231,9 +231,15 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     } catch { return 'unknown'; }
   }
   invalidate(): void { this.generation = id('generation'); }
+  /** Only history boundaries hydrate a whole chat. Ordinary callers resolve one row. */
+  private hydrate(ctx: HostContext, messages: HostMessage[]): void {
+    const storage = ctx.chatMetadata[this.storageKey]?.storage;
+    if (storage?.version === 3 || storage?.version === 4) expandPointers(messages, this.storageKey, storage);
+  }
   /** Existing replies already have an owner. Expand pointers once for the full replay. */
   replayTargets(start: number): { index: number; binding: Binding }[] {
     const ctx = this.ctx(), key = this.storageKey;
+    this.hydrate(ctx, ctx.chat);
     const targets: { index: number; binding: Binding }[] = [];
     const seen = new Set<string>();
     for (const [index, m] of ctx.chat.entries()) {
@@ -253,33 +259,47 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     const ctx = this.ctx(), message = ctx.chat[index];
     if (!message) fail('MESSAGE_NOT_FOUND', '当前消息不存在');
     if (message.is_user || message.is_system) fail('NOT_ASSISTANT_MESSAGE', 'SOLVE 操作只能绑定角色回复，不能写入用户或系统消息');
+    this.hydrate(ctx, [message]);
     const key = this.storageKey;
     const extra = message.extra ??= {};
     let saved = extra[key] as SwipeArchive | undefined;
     let messageId = saved?.messageId ?? message.swipe_info?.find(s => s?.extra?.[key]?.messageId)?.extra?.[key]?.messageId;
-    if (!messageId || ctx.chat.slice(0, index).some(m => m.extra?.[key]?.messageId === messageId)) messageId = id('message');
+    if (messageId) {
+      for (let i = 0; i < index; i++) {
+        if (ctx.chat[i]?.extra?.[key]?.messageId === messageId) { messageId = undefined; break; }
+      }
+    }
+    messageId ??= id('message');
     const nativeIndex = message.swipe_id ?? 0;
     const info = message.swipe_info?.[nativeIndex];
     const infoSaved = info?.extra?.[key] as SwipeArchive | undefined;
     let swipeId = infoSaved?.nativeIndex === nativeIndex ? infoSaved.swipeId : saved?.nativeIndex === nativeIndex ? saved.swipeId : undefined;
-    if (!swipeId || message.swipe_info?.some((s, i) => i !== nativeIndex && s.extra?.[key]?.swipeId === swipeId)) swipeId = id('swipe');
+    if (!swipeId || message.swipe_info?.some((s, i) => i !== nativeIndex && s?.extra?.[key]?.swipeId === swipeId)) swipeId = id('swipe');
+    const binding = { chatId: ctx.chatId, messageId, swipeId, generationToken: this.generation };
+    this.targets.set(binding, index);
     if (saved && saved.messageId === messageId && saved.swipeId === swipeId && saved.nativeIndex === nativeIndex && (!infoSaved?.headId || saved.headId === infoSaved.headId)) {
-      return { chatId: ctx.chatId, messageId, swipeId, generationToken: this.generation };
+      return binding;
     }
     extra[key] = { ...saved, messageId, swipeId, nativeIndex, ...(saved?.headId ? { headId: saved.headId } : {}) };
     delete extra[key].ref; delete extra[key].index;
     // A fresh overswipe must not inherit the previous reply's selected head.
     if (saved?.messageId !== messageId || saved?.swipeId !== swipeId) delete extra[key].headId;
-    return { chatId: ctx.chatId, messageId, swipeId, generationToken: this.generation };
+    return binding;
   }
-  assertCurrent(binding: Binding): void {
+  assertCurrent(binding: Binding): void { this.currentMessage(binding); }
+  currentMessage(binding: Binding): HostMessage {
     const ctx = this.ctx(), key = this.storageKey;
     if (ctx.chatId !== binding.chatId || (binding.generationToken && binding.generationToken !== this.generation)) fail('STALE_BINDING', '请求已不属于当前聊天或生成任务');
-    const message = ctx.chat.find(m => m.extra?.[key]?.messageId === binding.messageId);
+    const index = this.targets.get(binding);
+    const target = ctx.chat[index ?? ctx.chat.length - 1];
+    const message = target?.extra?.[key]?.messageId === binding.messageId ? target :
+      ctx.chat.find(m => m.extra?.[key]?.messageId === binding.messageId);
     if (!message || message.extra?.[key]?.swipeId !== binding.swipeId || message.extra?.[key]?.nativeIndex !== (message.swipe_id ?? 0)) fail('STALE_BINDING', '消息或Swipe已经切换');
+    return message;
   }
   loadMemory(): Archive | undefined {
     const ctx = this.ctx();
+    this.hydrate(ctx, ctx.chat);
     return archiveFromChat(ctx.chatMetadata, ctx.chat, this.storageKey);
   }
   private async post(path: string, body: unknown): Promise<any> {
@@ -310,6 +330,8 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   async load(inspect?: (metadata: HostContext['chatMetadata']) => void): Promise<Archive | undefined> {
     const file = await this.readFile();
     if (file) inspect?.(file[0].chat_metadata ?? {});
+    const ctx = this.ctx();
+    this.hydrate(ctx, ctx.chat);
     const archive = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as HostMessage[], this.storageKey) : undefined;
     this.baseline = archive ? await hash(archive) : null;
     if (this.nativeBaseline === undefined) this.nativeBaseline = this.baseline;
@@ -423,19 +445,19 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (!remote) fail('REMOTE_HEAD_CHANGED', '酒馆原生修改尚未保存，请等待保存后重新检查');
     const proof = clone(remote);
     const messages = this.ctx().chat;
-    const owners = new Set(messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s.extra)]).filter(e => e?.[key]).map(e => headKey(e![key])));
+    const owners = new Set(messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s?.extra)]).filter(e => e?.[key]).map(e => headKey(e![key])));
     // The deletion event may arrive after the native save. Only restore known, now-carrierless ancestors.
     for (const [commitId, commit] of Object.entries(expected.commits)) if (!proof.commits[commitId] && !owners.has(headKey(commit.binding))) proof.commits[commitId] = clone(commit);
     if (await hash(proof) !== expectedHash) fail('REMOTE_HEAD_CHANGED', '酒馆原生修改尚未保存或远端历史已变化，请等待保存后重新检查');
     this.baseline = await hash(remote);
   }
-  async selectedHead(binding: Binding): Promise<string | undefined> {
-    this.assertCurrent(binding);
+  async selectedHead(binding: Binding, lookup?: (id: string) => Commit | undefined): Promise<string | undefined> {
     const key = this.storageKey;
-    const ctx = this.ctx(), message = ctx.chat.find(m => m.extra?.[key]?.messageId === binding.messageId)!;
+    const message = this.currentMessage(binding);
     const saved = message.extra?.[key] as SwipeArchive;
-    const archive = this.loadMemory();
-    const commit = saved?.headId ? archive?.commits[saved.headId] : undefined;
+    if (!saved?.headId) return undefined;
+    const commit = lookup ? lookup(saved.headId) : this.loadMemory()?.commits[saved.headId];
+    if (lookup && !commit) fail('STATE_NOT_ALIGNED', '当前回复尚未加载，请重新读取历史');
     if (!commit || commit.binding.messageId !== binding.messageId || commit.binding.swipeId !== binding.swipeId) return undefined;
     if (this.blockTags !== false && commit.textDigest !== await hash(message.mes) && !operationsMatchCommit(message.mes, commit, this.blockTags)) fail('REPLAY_REQUIRED', '消息里的变量操作已变化，请显式重放历史');
     return commit.id;
@@ -454,7 +476,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         }
       }
     }
-    expandPointers(messages, key);
+    expandPointers(messages, key, metadata[key]?.storage);
     const { commits: _commits, heads: _heads, ...header } = archive;
     metadata[key] = { ...header, geneses: storeGeneses(archive) };
     // 1.19 recreates an untainted one-message chat while editing/exporting a card.
@@ -723,7 +745,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         }
       }
     }
-    expandPointers(ctx.chat, key);
+    expandPointers(ctx.chat, key, chat[0].chat_metadata[key]?.storage);
     const metadata = { ...ctx.chatMetadata, tainted: true, [key]: clone(chat[0].chat_metadata[key]),
       variables: { ...ctx.chatMetadata.variables, [key]: clone(chat[0].chat_metadata.variables[key]) } };
     if (ctx.updateChatMetadata) ctx.updateChatMetadata(metadata, true); else Object.assign(ctx.chatMetadata, metadata);

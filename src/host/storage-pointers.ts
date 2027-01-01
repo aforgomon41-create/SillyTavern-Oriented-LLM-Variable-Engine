@@ -1,5 +1,6 @@
+import { repairPointers } from './repair-pointers.js';
 import { fail } from '../json.js';
-import { floorBinding } from './storage.js';
+import { floorBinding, type ReadableStorage } from './storage.js';
 import { readToken, storeToken } from './storage-tokens.js';
 import type { HostMessage } from './sillytavern.js';
 import type { Archive } from '../types.js';
@@ -76,29 +77,50 @@ export function reconcileSwipeDeletion(messages: HostMessage[], archive: Archive
 // Only ignore the redundant copy when it cannot own any formal record.
 function copiedEmptySwipe(message: HostMessage, key: string, slot: number, extra?: Record<string, any>): boolean {
   const active = message.extra?.[key], copy = extra?.[key], count = message.swipes?.length;
+  if (extra === message.extra || !active?.messageId || active.ref || active.headId || !copy) return false;
+  const old = copy.index ?? 0;
+  const previous = message.variables?.[old]?.[key];
+  const owner = message.swipe_info?.[old]?.extra?.[key];
+  const confirmedCopy = previous && [3, 4].includes(previous.version) &&
+    previous.commit?.id === copy?.ref && owner?.ref === copy?.ref &&
+    floorBinding(previous).messageId === active?.messageId && floorBinding(previous).swipeId !== active?.swipeId;
   return !!count && slot === message.swipe_id && slot >= 0 && slot < count
     && message.swipes?.[slot] === message.mes && message.swipe_info?.length === count
     && extra === message.swipe_info[slot]?.extra && extra !== message.extra
     && !!active?.messageId && !!active.swipeId && active.nativeIndex === slot
     && !active.ref && !active.headId && !active.commits
-    && Number.isInteger(copy?.index) && copy.index >= 0 && copy.index < slot
+    && Number.isInteger(old) && old >= 0 && old < slot && typeof copy?.ref === 'string'
     && Object.keys(copy).every(k => k === 'ref' || k === 'index')
-    && Array.isArray(message.variables) && message.variables.length === count
-    && message.variables.every((v: Record<string, unknown> | null) => v?.[key] == null);
+    && message.variables?.[slot]?.[key] == null
+    && (confirmedCopy || (Array.isArray(message.variables) && message.variables.length === count
+      && message.variables.every((v: Record<string, unknown> | null) => v?.[key] == null)));
 }
 
 /** Hydrate only host identity pointers; persisted floor records stay compact and readable. */
-export function expandPointers(messages: HostMessage[], storageKey = 'solve'): void {
+export function expandPointers(messages: HostMessage[], storageKey = 'solve', storage?: ReadableStorage): void {
   for (const message of messages) {
+    repairPointers(message, storageKey, storage);
     const selected = message.swipe_id ?? 0;
     const targets: Array<{ extra: Record<string, any> | undefined; isActive: boolean; slotIndex: number }> = [
       { extra: message.extra, isActive: true, slotIndex: selected },
-      ...(message.swipe_info ?? []).map((info, i) => ({ extra: info?.extra, isActive: i === selected, slotIndex: i })),
+      ...Array.from(message.swipe_info ?? [], (info, i) => ({ extra: info?.extra, isActive: i === selected, slotIndex: i })),
     ];
     for (const { extra, isActive, slotIndex } of targets) {
       const saved = extra?.[storageKey];
       if (!saved || saved.ref === undefined) continue;
-      if (Object.getOwnPropertyDescriptor(saved, 'messageId')?.enumerable === false) continue;
+      if (Object.getOwnPropertyDescriptor(saved, 'messageId')?.enumerable === false &&
+          saved.nativeIndex === slotIndex && (saved.index ?? 0) === slotIndex &&
+          message.variables?.[slotIndex]?.[storageKey]?.commit?.id === saved.ref &&
+          saved.headId === readToken(saved.ref)) continue;
+      if (isActive && copiedEmptySwipe(message, storageKey, slotIndex, extra)) {
+        delete extra![storageKey];
+        continue;
+      }
+      if (!isActive && !saved.commits && !message.variables?.[slotIndex]?.[storageKey] &&
+          !(message.variables ?? []).some((v: any) => v?.[storageKey]?.commit?.id === saved.ref)) {
+        delete extra![storageKey];
+        continue;
+      }
       const refId = readToken(saved.ref);
       const declaredIndex = saved.index ?? 0;
       let resolvedIndex = declaredIndex;
@@ -113,7 +135,7 @@ export function expandPointers(messages: HostMessage[], storageKey = 'solve'): v
           if (found >= 0) {
             resolvedIndex = found;
             floor = message.variables![found]![storageKey];
-          } else if (!isActive || copiedEmptySwipe(message, storageKey, slotIndex, extra)) {
+          } else if (!isActive && !saved.commits) {
             delete extra![storageKey];
             continue;
           } else {
@@ -121,11 +143,23 @@ export function expandPointers(messages: HostMessage[], storageKey = 'solve'): v
           }
         }
       }
+      if (isActive && resolvedIndex !== slotIndex && message.swipes?.[slotIndex] === message.mes) {
+        const owner = message.swipe_info?.[resolvedIndex]?.extra?.[storageKey];
+        const slot = message.variables?.[slotIndex]?.[storageKey];
+        // A newly appended swipe can clone both extra and variables. The old
+        // slot still owns the commit. Leave its variables intact for packing.
+        if (declaredIndex === resolvedIndex && Object.keys(saved).every(k => k === 'ref' || k === 'index')
+            && owner?.ref === saved.ref && (!slot || slot.commit?.id === floor.commit.id)) {
+          delete extra![storageKey];
+          continue;
+        }
+        fail('STORAGE_HEAD_MISMATCH', '当前候选不能继承其他位置的变量');
+      }
       if (!isActive && resolvedIndex !== slotIndex) {
         const ownerExtra = resolvedIndex === selected
           ? message.extra?.[storageKey]
           : message.swipe_info?.[resolvedIndex]?.extra?.[storageKey];
-        if (ownerExtra?.ref === saved.ref) {
+        if (!saved.commits && ownerExtra?.ref === saved.ref) {
           delete extra![storageKey];
           continue;
         }
@@ -147,7 +181,7 @@ export function expandPointers(messages: HostMessage[], storageKey = 'solve'): v
 }
 export function compactPointers(messages: HostMessage[], storageKey = 'solve'): void {
   for (const message of messages) {
-    for (const extra of [message.extra, ...(message.swipe_info ?? []).map(info => info.extra)]) {
+    for (const extra of [message.extra, ...(message.swipe_info ?? []).map(info => info?.extra)]) {
       const saved = extra?.[storageKey];
       if (!saved?.headId) continue;
       const index = saved.nativeIndex, floor = message.variables?.[index]?.[storageKey];

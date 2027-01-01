@@ -1,3 +1,4 @@
+import { SelectionCursor } from './selection-cursor.js';
 import type { HistoryQueryOptions } from '../history-index.js';
 import { prepareEdits } from './prepare-edits.js';
 import { compile } from '../schema.js';
@@ -20,7 +21,7 @@ import type { ProjectionOptions } from '../projection.js';
 import jsonpatch from 'fast-json-patch';
 import { isModuleEnabled } from '../schema.js';
 import { activeVariableView, writeMessageVariableViews } from './variables.js';
-import { readToken } from './storage-tokens.js';
+import { readToken, storeToken } from './storage-tokens.js';
 import { expandPointers, reconcileSwipeDeletion } from './storage-pointers.js';
 import { verifyDefinitionSnapshot } from '../definition-snapshot.js';
 import { adoptArchive, checkAdopted, compatibleAdoption, mergeDataWithDefaults, verifyAdoption, type AdoptionMismatch } from '../adopt.js';
@@ -204,7 +205,7 @@ export class SillyTavernController {
       ctx.chatMetadata.variables = { ...ctx.chatMetadata.variables, [this.storageKey]: view };
     } catch { /* Stale/disposed contexts must not touch the next chat. */ }
   }
-  bumpSwipeEpoch(): number { return ++this.swipeEpoch; }
+  bumpSwipeEpoch(): number { this.selection = undefined; return ++this.swipeEpoch; }
   private async syncVariableViews(options: { fatalOnDrift?: boolean } = {}): Promise<void> {
     this.assertBound();
     this.updateVariableSnapshot();
@@ -252,6 +253,7 @@ export class SillyTavernController {
     const onError = (error: unknown) => this.report(error);
     return this.enqueue(async () => {
       if (this.disposed || token !== this.swipeEpoch) return;
+      this.selection = undefined;
       this.operator?.abort(); this.adapter.invalidate();
       // Selecting can lose a race with the tavern's own save right after a swipe: try again quietly before reporting.
       let failure: unknown;
@@ -260,7 +262,7 @@ export class SillyTavernController {
         if (wait) { await new Promise(resolve => setTimeout(resolve, wait)); if (this.disposed || token !== this.swipeEpoch) return; this.adapter.invalidate(); }
         try {
           const binding = this.adapter.binding(index);
-          const head = await this.adapter.selectedHead(binding);
+          const head = await this.adapter.selectedHead(binding, id => this.runtime.getCommit(id));
           matchedHead = head;
           await this.runtime.select(head ?? this.findParent(index));
           if (token !== this.swipeEpoch) return;
@@ -276,7 +278,7 @@ export class SillyTavernController {
       // effects. Never consume the placeholder used while generating a new swipe.
       let aligned = true;
       try {
-        const selected = this.findParent(this.context().chat.length, undefined, true);
+        const selected = this.selectedHistory();
         if (selected !== this.runtime.headId && matchedHead && !this.runtime.pendingCount && !this.pendingImportError)
           await this.runtime.select(selected, () => token === this.swipeEpoch);
         aligned = selected === this.runtime.headId;
@@ -322,7 +324,7 @@ export class SillyTavernController {
       onError(error);
     });
   }
-  handleAfterSwipeDeletion(): Promise<void> { return this.runDeleted(); }
+  handleAfterSwipeDeletion(): Promise<void> { this.selection = undefined; return this.runDeleted(); }
   handleSwipeDeletionError(error: unknown): void {
     if (!this.disposed) { this.markDirty(describeError(error).message); this.report(error); }
   }
@@ -596,7 +598,24 @@ export class SillyTavernController {
     const fix = this.runtime.pendingCount ? '可以点输入框上方的「重试保存」' : '可以点输入框上方的「重新处理变量」或「重建」';
     try { (globalThis as any).toastr?.warning(`SOLVE 没有处理第 ${index} 楼回复里的变量操作：${why}。${fix}。`, 'SOLVE', { timeOut: 15000 }); } catch { /* no toasts */ }
   }
-  private findParent(beforeIndex: number, archive?: import('../types.js').Archive, strict = false): string {
+  private selection?: SelectionCursor;
+  private selectedHistory(): string {
+    const chat = this.context().chat;
+    const saved = this.selection?.current(this.runtime, chat);
+    if (saved !== undefined) return saved;
+    this.selection = undefined;
+    const cursor = new SelectionCursor(this.runtime, chat, this.storageKey, !!this.blockTags);
+    const head = this.findParent(chat.length, undefined, true, cursor);
+    cursor.confirm(head);
+    this.selection = cursor;
+    return head;
+  }
+  private parentForNewReply(index: number): string {
+    const chat = this.context().chat;
+    if (index === chat.length - 1 && !chat[index]?.extra?.[this.storageKey]?.headId) return this.selectedHistory();
+    return this.findParent(index);
+  }
+  private findParent(beforeIndex: number, archive?: import('../types.js').Archive, strict = false, cursor?: SelectionCursor): string {
     const link = (id: string) => {
       if (!archive) return this.runtime.historyLink(id);
       const c = archive.commits[id];
@@ -608,9 +627,13 @@ export class SillyTavernController {
       const message = messages[i];
       const pointer = message?.extra?.[key];
       // SillyTavern can clone the selected swipe without its non-enumerable binding fields.
-      if (message && ((pointer?.ref !== undefined && !pointer.headId) ||
-          (!pointer && message.swipe_info?.[message.swipe_id ?? 0]?.extra?.[key]?.ref !== undefined)))
-        expandPointers([message], key);
+      const slot = message?.swipe_id ?? 0;
+      if (message && ((pointer?.ref !== undefined && (!pointer.headId || pointer.nativeIndex !== slot ||
+          pointer.ref !== storeToken(pointer.headId))) ||
+          (!pointer && (message.swipe_info?.[slot]?.extra?.[key]?.ref !== undefined ||
+            [3, 4].includes(message.variables?.[slot]?.[key]?.version)))))
+        expandPointers([message], key, this.context().chatMetadata[key]?.storage);
+      if (message) cursor?.observe(i, message);
       const head = message?.extra?.[key]?.headId;
       if (!head) {
         // A missed edit can add an operation without a pointer. Only fill
@@ -705,7 +728,7 @@ export class SillyTavernController {
     if (!this.ready || !this.runtime) return;
     if (this.aligning) return this.aligning;
     if (this.busy || this.generated) return;
-    try { return this.alignSelection(this.findParent(this.context().chat.length, undefined, true)); }
+    try { return this.alignSelection(this.selectedHistory()); }
     catch (error) {
       if (!(error instanceof SelectionGap) || this.runtime.pendingCount || this.pendingImportError ||
           this.runtime.pendingHookCount || this.nativeHistoryChanged) return;
@@ -716,7 +739,7 @@ export class SillyTavernController {
     }
   }
   private async repairSelection(): Promise<void> {
-    try { this.findParent(this.context().chat.length, undefined, true); }
+    try { this.selectedHistory(); }
     catch (error) {
       if (!(error instanceof SelectionGap) || this.generated || this.runtime.pendingCount || this.pendingImportError ||
           this.nativeHistoryChanged) throw error;
@@ -800,6 +823,7 @@ export class SillyTavernController {
     }
     // An edited reply: prose-only edits keep history intact; operation-block edits auto-replay inside the queue.
     this.listen('MESSAGE_EDITED', (index: number) => {
+      this.selection = undefined;
       if (this.blockTags === false) return;
       const tags = this.blockTags;
       return this.enqueue(async () => {
@@ -822,7 +846,7 @@ export class SillyTavernController {
         }
       }).catch(onError);
     });
-    this.listen('MESSAGE_DELETED', () => this.runDeleted());
+    this.listen('MESSAGE_DELETED', () => { this.selection = undefined; return this.runDeleted(); });
     if (!this.options.coordinateSwipeDeletion) {
       this.listen('MESSAGE_SWIPE_DELETED', async event => {
         try {
@@ -1350,7 +1374,7 @@ export class SillyTavernController {
     const index = options.index ?? this.lastAssistantIndex(), binding = this.adapter.binding(index);
     return this.enqueue(async () => {
       this.assertReady(); if (this.pendingImportError) fail('PENDING_CONFLICT', this.pendingImportError); this.adapter.assertCurrent(binding);
-      const head = await this.adapter.selectedHead(binding);
+      const head = await this.adapter.selectedHead(binding, id => this.runtime.getCommit(id));
       if (!head) fail('NO_SWIPE_STATE', '当前回复尚未完成变量同步');
       if (this.runtime.headId !== head) await this.runtime.select(head);
       const current = this.runtime.getCommit(head)!, last = current.actions.at(-1);
@@ -1359,7 +1383,7 @@ export class SillyTavernController {
       const before = Object.values(archive.commits).find(c => c.id !== current.id && c.parentId === current.parentId
         && headKey(c.binding) === headKey(current.binding) && canonical(c.actions) === want);
       if (!before) fail('UNDO_UNAVAILABLE', '找不到这次操作之前的记录，无法撤销');
-      const message = this.context().chat.find(m => m.extra?.[this.storageKey]?.messageId === binding.messageId)!;
+      const message = this.adapter.currentMessage(binding);
       let text: string | undefined;
       if (this.blockTags === false || !this.blockTags.mutual) {
         text = message.mes;
@@ -1429,8 +1453,8 @@ export class SillyTavernController {
     if (this.generated && this.mode() === 'in-band') fail('GENERATION_BUSY', '模型正在根据当前变量生成回复，请等生成结束再修改');
     await this.ensureAnchoredArchive(binding, expectedHead);
     await this.repairSelection();
-    const message = this.context().chat.find(m => m.extra?.[this.storageKey]?.messageId === binding.messageId)!;
-    const head = await this.adapter.selectedHead(binding);
+    const message = this.adapter.currentMessage(binding);
+    const head = await this.adapter.selectedHead(binding, id => this.runtime.getCommit(id));
     // A completed plain reply inherits its predecessor until its first edit.
     // Never convert an unprocessed model action or a live overswipe into one.
     if (!head && ((message.swipes && (message.swipe_id ?? 0) >= message.swipes.length) ||
@@ -1439,7 +1463,7 @@ export class SillyTavernController {
     }
     if (batch) {
       const mutual = this.blockTags && this.blockTags.mutual || undefined;
-      const target = head ?? this.findParent(index);
+      const target = head ?? this.parentForNewReply(index);
       if (this.runtime.headId !== target) await this.runtime.select(target);
       const { draft, commits } = await prepareEdits(this.runtime, this.history, binding, batch.inputs, message.mes, mutual, this.blockTags !== false);
       this.assertBound();
@@ -1449,12 +1473,12 @@ export class SillyTavernController {
       return result;
     }
     if (this.blockTags === false || !this.blockTags.mutual) {
-      const targetHead = head ?? this.findParent(index);
+      const targetHead = head ?? this.parentForNewReply(index);
       if (expectedHead !== undefined && (expectedHead !== targetHead || expectedHead !== this.runtime.headId)) fail('HEAD_CHANGED', '状态已变化或目标楼层不一致，请重新预演；当前执行位置未改变');
       if (this.runtime.headId !== targetHead) await this.runtime.select(targetHead);
       return this.persist(() => this.runtime.submit(input, binding, message.mes, { expectedHead, ...(this.blockTags === false ? {} : { sourceText: message.mes }) }));
     }
-    const target = head ?? this.findParent(index);
+    const target = head ?? this.parentForNewReply(index);
     if (expectedHead !== undefined && (expectedHead !== target || expectedHead !== this.runtime.headId)) fail('HEAD_CHANGED', '状态已变化或目标楼层不一致，请重新预演；当前执行位置未改变');
     if (this.runtime.headId !== target) await this.runtime.select(target);
     const existing = head ? this.runtime.getCommit(head)!.actions.filter(a => a.source === 'user') : [];
@@ -1594,7 +1618,7 @@ export class SillyTavernController {
     if (!this.ready) fail('STATE_NOT_ALIGNED', this.reason || '重放完成后变量仍未对齐');
   }
   private checkAlignment(): void {
-    try { if (this.findParent(this.context().chat.length) !== this.runtime.headId) this.markDirty('后续历史尚未对齐，请重放后续楼层'); }
+    try { if (this.selectedHistory() !== this.runtime.headId) this.markDirty('后续历史尚未对齐，请重放后续楼层'); }
     catch (error) { this.markDirty(describeError(error).message); }
   }
   private markDirty(reason: string): void {
@@ -1604,7 +1628,7 @@ export class SillyTavernController {
     let aligned = this.ready, reason = this.ready ? '' : this.reason;
     if (aligned && this.runtime) {
       try {
-        const head = this.findParent(this.context().chat.length, undefined, true);
+        const head = this.selectedHistory();
         if (head !== this.runtime.headId) {
           aligned = false;
           reason = '选中历史尚未对齐，请重放后续楼层';
@@ -1628,7 +1652,7 @@ export class SillyTavernController {
   }
   private assertReadable(): void {
     this.assertReady();
-    if (this.findParent(this.context().chat.length, undefined, true) !== this.runtime.headId)
+    if (this.selectedHistory() !== this.runtime.headId)
       fail('STATE_NOT_ALIGNED', '当前回复尚未完成变量对齐');
   }
   getState() { this.assertReadable(); return this.runtime.getState(); }
@@ -1673,7 +1697,7 @@ export class SillyTavernController {
   }
   getGuide(tag?: string): string {
     this.assertReady();
-    if (this.findParent(this.context().chat.length) !== this.runtime.headId) fail('STATE_NOT_ALIGNED', '模型输入尚未对齐当前选中的历史');
+    if (this.selectedHistory() !== this.runtime.headId) fail('STATE_NOT_ALIGNED', '模型输入尚未对齐当前选中的历史');
     return guide(this.core.definition, this.runtime.getState(), tag);
   }
   getProjectedState(options: ProjectionOptions = {}) { return project(this.core.definition, this.getState(), options); }
@@ -1985,6 +2009,7 @@ export class SillyTavernController {
   }
   dispose(): void {
     if (this.disposed) return;
+    this.selection = undefined;
     this.generationEpoch++; this.finalizingGeneration = false; this.releaseGeneration?.();
     clearTimeout(this.cacheTimer); this.cacheTimer = undefined;
     this.disposed = true; this.readyState = false; this.reason = '控制器已释放'; this.operator?.abort(); this.adapter.invalidate(); this.runtime?.invalidate();
