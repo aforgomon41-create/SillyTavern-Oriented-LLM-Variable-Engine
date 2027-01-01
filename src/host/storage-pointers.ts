@@ -119,6 +119,14 @@ export function expandPointers(messages: HostMessage[], storageKey = 'solve'): v
         Object.defineProperty(expanded, key, { value, writable: true, configurable: true, enumerable: false });
       extra![storageKey] = expanded;
     }
+    // A host can replace message.extra during a swipe while retaining the
+    // selected slot. Restore only the pointer verified against that exact
+    // slot's formal record above. A fresh overswipe has no such slot.
+    const choice = message.swipe_info?.[selected]?.extra?.[storageKey];
+    if (!message.extra?.[storageKey] && choice?.ref !== undefined && choice.nativeIndex === selected &&
+        choice.headId && message.swipes?.[selected] === message.mes) {
+      (message.extra ??= {})[storageKey] = Object.defineProperties({}, Object.getOwnPropertyDescriptors(choice));
+    }
   }
 }
 export function compactPointers(messages: HostMessage[], storageKey = 'solve'): void {

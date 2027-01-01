@@ -264,7 +264,7 @@ test('手改旧操作后显式重放，下游重新计算且旧历史可恢复',
   assert.ok(controller.runtime.archive.commits[first!.id]);
   controller.dispose();
 });
-test('中间楼层切Swipe后未重放的下游禁止直接接续和输出宏', async () => {
+test('中间楼层切换后只向模型提供重算过的历史，重复重放不叠加', async () => {
   const { controller, ctx, addReply, emit, macros } = await setup();
   const index = addReply(); await controller.processMessage(index);
   const message = ctx.chat[index]!, aExtra = structuredClone(message.extra);
@@ -273,10 +273,10 @@ test('中间楼层切Swipe后未重放的下游禁止直接接续和输出宏', 
   const next = addReply('{"$inc":{"@alice.hp":-10}}'); await controller.processMessage(next);
   message.swipe_id = 1; message.mes = message.swipes![1]!; message.extra = structuredClone(aExtra);
   await emit('swipe', index); await controller.processMessage(index);
-  assert.equal(macros.get('solve_json').handler({ unnamedArgs: [] }), '', '历史未对齐时宏输出空内容，不把过时的状态交给模型');
+  assert.equal(JSON.parse(macros.get('solve_json').handler({ unnamedArgs: [] })).characters['@alice'].hp, 60);
   assert.match(macros.get('solve_SOP').handler({ unnamedArgs: [] }), /SOLVE 变量操作说明/u, '操作说明不依赖状态');
-  let aborted = false; await controller.intercept([], 1000, () => { aborted = true; }); assert.equal(aborted, false, '历史不一致时照常发送，不中止');
-  assert.ok(controller.journal.read().some(l => l.code === 'REQUEST_UNTRACKED'), '记下这一轮不更新变量');
+  let aborted = false; await controller.intercept([], 1000, () => { aborted = true; }); assert.equal(aborted, false, '自动对齐后照常发送');
+  assert.ok(!controller.journal.read().some(l => l.code === 'REQUEST_UNTRACKED'), '修复后可以继续跟踪变量');
   await controller.replayFrom(next);
   assert.equal((controller.runtime.getState().data.characters as any).alice.hp, 60);
   controller.dispose();

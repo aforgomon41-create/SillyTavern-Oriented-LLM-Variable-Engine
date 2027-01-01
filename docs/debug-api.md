@@ -1,4 +1,4 @@
-# SOLVE 0.10.1 调试与恢复 API
+# SOLVE 调试与恢复 API
 
 作者脚本可直接调用这些接口。所有正式状态修改仍走操作归档；读取和预演不会直接写聊天。
 
@@ -43,7 +43,20 @@ const result = await kernel.submitTogether(changes, id);
 
 原生扩展加载后使用 `SOLVE.register(definition, {characters, attach})`。`characters` 是明确绑定的角色头像文件名数组，例如 `['测试角色.png']`；`attach` 接收下方的控制器配置。页面刷新后需要作者脚本再次注册定义。已有聊天按定义指纹选取已注册版本，未绑定的新角色不自动初始化。
 
-也可用 `SOLVE.attach(definition, options)` 手动绑定当前聊天。`SOLVE.controller` 返回当前控制器，未绑定时为 undefined。`SOLVE.sessions.getStatus()` 返回自动绑定状态及缺失定义等原因；`SOLVE.sessions.subscribe(listener)` 观察变化；`SOLVE.detach()` 停止自动绑定并释放实例。页面上有 SOLVE 界面时，没有存档的聊天停在 `phase: 'choose'`（等玩家在弹窗里选）或 `'off'`（玩家选了不用），`getStatus().candidates` 列出可选的结构；`SOLVE.sessions.choose(key)` 用其中一个绑定当前聊天，`SOLVE.sessions.turnOff()` 记下这个聊天不用。`SOLVE.uninstall()` 把 SOLVE 从页面上完整卸下（界面、钩子、注入、全局变量）。
+也可用 `SOLVE.attach(definition, options)` 手动绑定当前聊天。`SOLVE.controller` 未绑定时为 undefined。用 `SOLVE.sessions.subscribe(listener)` 观察变化，`SOLVE.detach()` 停止自动绑定并释放实例，`SOLVE.uninstall()` 卸下运行时。
+
+当前源码在 0.10.1 的注册方式上补充了两个选择方法。新聊天处于 `unbound` 时先看 `reason`，确认角色和作者脚本是否匹配。`choose` 表示有可选结构，`off` 表示已停用。全局注册不会自动接管无关角色。没有内置选择弹窗，作者可以在自己的脚本里提供选择入口。
+
+```js
+const status = SOLVE.sessions.getStatus();
+if (status.phase === 'choose') {
+  console.table(status.candidates);
+  // 用户选定后，把对应的 key 传给 await SOLVE.sessions.choose(key)
+  // 用户选了不用时，调用 await SOLVE.sessions.turnOff()
+}
+```
+
+这两个方法只用于尚未绑定的聊天。已有存档继续按原定义校验。需要兼容已发布的 0.10.1 时，先检查 `typeof SOLVE.sessions.choose === 'function'`，原有的角色绑定注册不需要修改。
 
 缺少原定义时，`await SOLVE.sessions.inspectArchive(commitId?)` 可以只读查看归档和已执行状态；它不运行作者函数，也不允许用其他版本重放。
 
@@ -148,7 +161,7 @@ console.log(saved.feedback);
 | `compareCommits(beforeId,afterId)` | 两个历史状态的 dataPatch / enginePatch 差异 |
 | `validateArchive()` | 校验各个保留 HEAD，分别返回成功或具体错误和耗时 |
 | `refresh()` | 重新检查并恢复当前历史；正文变化时要求重放，不能绕过不一致检查 |
-| `replayMessage(index)` | 重算指定楼层，保留旧修订 |
+| `replayMessage(index)` | 重算指定楼层，自动续算受影响的后续回复，保留旧修订 |
 | `replayFrom(index, options?)` | 按顺序计算并一次保存，支持 `signal` 和 `onProgress(done,total)` |
 | `rebuildCache()` | 清除并重建派生快照，保留待保存草稿 |
 
@@ -163,16 +176,16 @@ await controller.replayFrom(12, {
 // 在计算期间可从其他事件调用 stop.abort()
 ```
 
-原生删除末尾楼层会恢复剩余历史；删除中间楼层需要重放后续楼层。运行中的控制器会把仍被保留修订依赖的已删楼祖先放进存活回复的归档记录。没有控制器参与的第三方删除、且祖先从聊天文件中已彻底丢失时，不能凭缓存伪造恢复成功。
+删除末楼会回到上一条记录。删除中间楼层时，控制器保留旧修订依赖的记录，再从第一条受影响的回复重算。如果通知先到，会等待原生保存确认。若通知丢失，只有当前控制器还保留缺失的上游记录、当前选中历史也显示楼层缺失且存档核对通过时，才会自动恢复。若原始记录已经彻底丢失，请恢复聊天备份。
 
-从 0.9.0-preview.2 起，丢失回复切换或末楼删除通知时，`getStatus()` 和生成前检查可触发当前聊天的本地历史恢复。首次发现错位时仍返回 `ready: false`。恢复期间 `busy` 为真。订阅控制器通知或等待 `whenIdle()` 后重新检查 `ready`。多个读取者共享同一次恢复。已有待保存操作、候选绑定无效、操作内容变化或历史分叉时，不会自动改写聊天或重放操作。
+切换到纯剧情候选会去掉同楼旧版本的变量影响。例如从 100 依次扣 10 和 5，把扣 10 的回复换为无操作的版本后，当前值应为 95。状态查询只允许恢复已有的本地记录。选中历史尚未对齐时，`getStatus().ready` 为假，状态宏返回空串，直接读取会报错。切换、打开聊天、生成前检查或提交可触发后续回复重算。等待 `whenIdle()` 后再次检查状态。手动恢复用 `replayFrom(index)`。只有明确要放弃未保存操作时才使用 `rebuild()`。
 
 0.8.4 预览版按 1.19 的原生删除事件负载对齐当前/非当前 Swipe 的下标、身份和标准变量；宿主支持 makeLast 时在已注册的助手变量处理之后执行。另一客户端已更新归档，而当前页面仍选中旧修订时，`refresh()` 不会以旧正文覆盖新结果，会报 `STATE_NOT_ALIGNED` 并要求在酒馆重新加载聊天。先处理本地草稿，再重载聊天；该操作不自动合并两个客户端的动作。
 
 ## 保存失败与请求
 
 - `getPending()`：查看有效待保存候选。
-- `retryPending()`：重用候选结果保存，不重跑操作或再次调用模型。需切回原回复版本；正文改变时拒绝覆盖。
+- `retryPending()` 重用草稿结果保存。请先切回原候选及其上游版本。玩家草稿和批量重算草稿不能套用到别的候选。随正文生成的单条模型操作若原文已改，可从同一回复的新正文重新处理。
 - `discardPending()`：同步清理内存与本地草稿。若发现操作其实已经保存、仅响应丢失，会确认该事实并恢复正式结果，不把它当作未执行动作丢弃。
 - `getStatus().pendingImportError`：本地草稿与当前历史不兼容或格式损坏；正式历史仍可检查，可明确放弃本地草稿后继续。
 - `cancelOperator()`：取消独立操作模型请求，迟到结果不写回。

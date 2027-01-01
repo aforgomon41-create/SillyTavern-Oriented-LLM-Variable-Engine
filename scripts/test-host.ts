@@ -80,6 +80,43 @@ try {
   const branchArchive = archiveFromChat(branchFile[0].chat_metadata, branchFile.slice(1))!;
   assert.equal(await hash(await restore(branchArchive, before)), await hash(restored));
   checks.push('独立分支文件携带完整历史，离线恢复结果一致');
+  const middle = ctx.chat[1]!;
+  middle.swipes!.push('这次没有受伤。');
+  middle.swipe_info!.push({ extra: {} });
+  ctx.chat.push({ mes: '随后受伤。<solve_operate>{"$inc":{"@alice.hp":-5}}</solve_operate>', name: characterName, extra: {} });
+  await controller.processMessage(2);
+  const select = async (slot: number) => {
+    middle.swipe_id = slot;
+    middle.mes = middle.swipes![slot]!;
+    middle.extra = structuredClone(middle.swipe_info![slot]!.extra);
+    await controller.handleMessageSwiped(1);
+    await controller.whenIdle();
+  };
+  await select(1);
+  assert.equal(controller.getValue('@alice.hp'), 95);
+  await controller.submit({ $inc: { '@alice.hp': -1 } });
+  await select(0);
+  assert.equal(controller.getValue('@alice.hp'), 79); // 100 - 15 - 5 - 1
+  await select(1);
+  assert.equal(controller.getValue('@alice.hp'), 94);
+  const confirmed = await reloadAdapter.load();
+  assert.ok(confirmed);
+  assert.equal(((await restore(confirmed, controller.runtime.headId)).data.characters as any).alice.hp, 94);
+  checks.push('真实聊天文件中切换中间候选，纯剧情不继承扣减，切回及再次切换后回读为 94');
+  await select(0);
+  ctx.chat.splice(1, 1);
+  await controller.handleAfterSwipeDeletion();
+  const body = { avatar_url: avatar, file_name: chatName, ch_name: characterName, force: false,
+    chat: [{ chat_metadata: ctx.chatMetadata }, ...ctx.chat] };
+  const payload = JSON.stringify(body);
+  const response = await controller.guardNativeSave(JSON.parse(payload), () => post('/api/chats/save', JSON.parse(payload)));
+  assert.ok(response.ok);
+  await controller.whenIdle();
+  assert.equal(controller.getValue('@alice.hp'), 94);
+  const trimmed = await reloadAdapter.load();
+  assert.ok(trimmed);
+  assert.equal(((await restore(trimmed, controller.runtime.headId)).data.characters as any).alice.hp, 94);
+  checks.push('真实接口延迟保存删楼后，剩余动作重新计算并从文件恢复为 94');
   controller.dispose();
   report.passed = true;
 } catch (error) {

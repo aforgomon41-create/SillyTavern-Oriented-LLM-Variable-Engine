@@ -143,6 +143,10 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { native?: bo
       get controller() { return m.controller; },
       getStatus: () => m.getStatus(),
       subscribe: (listener: () => void) => m.subscribe(listener),
+      /** Bind a chat that is waiting for a pick (phase 'choose') to one of the candidates listed by getStatus(). */
+      choose: (key: string) => m.choose(key),
+      /** Remember that the current chat does not use SOLVE (phase 'off'); only valid before the chat has an archive. */
+      turnOff: () => m.turnOff(),
       inspectArchive: (commitId?: string) => m.inspectArchive(commitId),
       reconcile: (reload?: boolean) => m.reconcile(reload),
       journal: m.journal,

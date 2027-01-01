@@ -103,6 +103,11 @@ export class SolveRuntime {
   getCommit(commitId = this.currentHead): Commit | undefined { const value = this.currentArchive.commits[commitId]; return value ? clone(value) : undefined; }
   /** Alignment only needs IDs/parents. Never copy or expose entire Commit bodies. */
   historyLinks(): Map<string, string | null> { return new Map(Object.values(this.currentArchive.commits).map(commit => [commit.id, commit.parentId])); }
+  /** A detached link for checking a selected reply without cloning its patches or state. */
+  historyLink(id: string) {
+    const c = this.currentArchive.commits[id];
+    return c && { parentId: c.parentId, messageId: c.binding.messageId, swipeId: c.binding.swipeId, empty: !c.actions.length };
+  }
   getState(): LogicalState {
     if (!this.currentState) fail('STATE_NOT_READY', 'SOLVE 状态尚未恢复');
     return clone(this.currentState);
@@ -266,7 +271,9 @@ export class SolveRuntime {
           if (!revision || revision.id !== id || revision.binding.chatId !== draft.binding.chatId
               || (parent ? revision.parentId !== parent : !revision.parentId || !this.currentArchive.commits[revision.parentId])) fail('PENDING_INVALID', '重放草稿父链不一致');
           const owner = headKey(revision.binding);
-          if (!this.currentArchive.heads[owner] || changed.has(owner) || draft.archive.heads[owner] !== id) fail('PENDING_INVALID', '重放草稿楼层归属无效');
+          const inserted = !this.currentArchive.heads[owner] && revision.actions.length === 1 &&
+            revision.actions[0]?.source === 'model' && revision.actions[0]?.kind === 'operations';
+          if ((!this.currentArchive.heads[owner] && !inserted) || changed.has(owner) || draft.archive.heads[owner] !== id) fail('PENDING_INVALID', '重放草稿楼层归属无效');
           changed.add(owner); parent = id;
         }
       }

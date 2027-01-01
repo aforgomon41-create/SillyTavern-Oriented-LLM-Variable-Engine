@@ -23,6 +23,11 @@ export interface SessionManagerOptions {
 }
 interface Registration { definition: CompiledDefinition; characters: string[]; attach: AttachOptions; owner: string; priority: number }
 interface WorldRegistration extends Registration { selection: WorldInfoSelection }
+/** Human-readable list of what `choose(key)` accepts right now, so a failed call says what to do next. */
+function describeCandidates(candidates: { key: string; id: string; version: string; own: boolean }[]): string {
+  if (!candidates.length) return '当前聊天还没有注册任何可用的数据结构，请先让作者脚本注册定义';
+  return '可用的 key：' + candidates.map(c => `${c.key}（${c.id}@${c.version}${c.own ? '，卡自带' : '，全局注册'}）`).join('；');
+}
 
 /** Only explicitly registered character bindings initialize new chats (unless scope is 'all-chats'). Archived chats resolve by fingerprint. */
 export class SolveSessionManager {
@@ -104,7 +109,11 @@ export class SolveSessionManager {
   async choose(key: string): Promise<SillyTavernController> {
     if (!this.enableGate) fail('GATE_DISABLED', `命名空间 ${this.namespace} 未启用数据结构选择门禁`);
     const ctx = this.context();
-    if (!this.candidates().some(c => c.key === key)) fail('UNKNOWN_STRUCTURE', '这个数据结构已经不可用，请重新打开选择');
+    const candidates = this.candidates();
+    if (!candidates.some(c => c.key === key)) {
+      const why = key === undefined || key === null || key === '' ? '没有给出候选 key' : `没有这个候选数据结构（${String(key)}）`;
+      fail('UNKNOWN_STRUCTURE', `${why}。${describeCandidates(candidates)}`);
+    }
     if (ctx.chatMetadata[this.storageKey]?.definitionHash) fail('ALREADY_BOUND', '这个聊天已经在用 SOLVE');
     this.chosen.set(ctx.chatId, key);
     if (ctx.chatMetadata[this.offKey]) { delete ctx.chatMetadata[this.offKey]; }
@@ -210,8 +219,18 @@ export class SolveSessionManager {
         if (!picked) {
           this.detachActive();
           const off = Boolean(ctx.chatMetadata[this.offKey]);
-          this.phase = off || this.gate.skip ? 'off' : 'choose';
-          this.reason = off ? '这个聊天选了不用 SOLVE' : this.gate.skip ? '设置里选了新聊天不使用 SOLVE' : '这个聊天还没有选择数据结构';
+          const candidates = this.candidates();
+          if (off || this.gate.skip) {
+            this.phase = 'off';
+            this.reason = off ? '这个聊天选了不用 SOLVE' : '设置里选了新聊天不使用 SOLVE';
+          } else if (!candidates.length) {
+            // Nothing is registered for this chat: this is "not registered yet", not "waiting for a pick".
+            this.phase = 'unbound';
+            this.reason = '当前聊天还没有注册任何可用的数据结构：请先让作者脚本注册定义，之后可用 SOLVE.sessions.choose(key) 选定';
+          } else {
+            this.phase = 'choose';
+            this.reason = `这个聊天还没有选择数据结构：有 ${candidates.length} 个已注册结构等待选择，可用 SOLVE.sessions.choose(key) 选定，或用 SOLVE.sessions.turnOff() 让这个聊天不用 SOLVE`;
+          }
           this.notify(); return Promise.resolve();
         }
         if (pickedKey!.startsWith('w:')) worldRegistration = picked as WorldRegistration; else registration = picked;

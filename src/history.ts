@@ -2,6 +2,7 @@ import jsonpatch from 'fast-json-patch';
 import { assertJson, canonical, clone, fail, hash, id } from './json.js';
 import type { Action, Archive, Binding, Commit, ExecutionResult, Genesis, LogicalState } from './types.js';
 import { SolveCore } from './engine.js';
+import { nextRound } from './features.js';
 import { verifyDefinitionSnapshot } from './definition-snapshot.js';
 import { VerifiedHistory } from './verified-history.js';
 import { captureRestorePath, materializePath } from './history-restore.js';
@@ -89,7 +90,9 @@ export interface ReplayOptions {
   history?: VerifiedHistory;
   reuseUnchanged?: boolean;
 }
-export async function replay(core: SolveCore, archive: Archive, oldIds: string[], newParent: string,
+/** A previously plain reply can acquire its first model block during an edit. */
+type NewReply = { binding: Binding; action: Action; floor: number };
+export async function replay(core: SolveCore, archive: Archive, oldIds: (string | NewReply)[], newParent: string,
   replacements: Record<string, Action[]> = {}, options: ReplayOptions = {}): Promise<{ archive: Archive; headId: string }> {
   if (core.definition.fingerprint !== archive.definitionHash) fail('DEFINITION_MISMATCH', '重放必须使用原会话固定定义');
   const next = clone(archive);
@@ -102,14 +105,23 @@ export async function replay(core: SolveCore, archive: Archive, oldIds: string[]
   let lastYield = performance.now();
   for (const [index, oldId] of oldIds.entries()) {
     options.signal?.throwIfAborted();
-    const old = next.commits[oldId];
-    if (!old) fail('BROKEN_HISTORY', `缺少历史：${oldId}`);
-    if (headKey(next.commits[parent]!.binding) === headKey(old.binding) && next.commits[parent]!.actions.length) fail('REPLAY_SAME_SWIPE_PARENT', '重放必须从该Swipe前的父状态开始，不能叠加同Swipe累计修订');
-    if (old.semantics !== SEMANTICS) fail('SEMANTICS_MISMATCH', '引擎语义版本不同，不能自动重放');
-    const actions = replacements[oldId] ?? old.actions, anchor = next.commits[parent]!;
+    const old = typeof oldId === 'string' ? next.commits[oldId] : undefined;
+    if (typeof oldId === 'string' && !old) fail('BROKEN_HISTORY', `缺少历史：${oldId}`);
+    const binding = typeof oldId === 'string' ? old!.binding : oldId.binding;
+    const anchor = next.commits[parent]!;
+    if (headKey(anchor.binding) === headKey(binding) && anchor.actions.length) fail('REPLAY_SAME_SWIPE_PARENT', '重放必须从该Swipe前的父状态开始，不能叠加同Swipe累计修订');
+    if (old && old.semantics !== SEMANTICS) fail('SEMANTICS_MISMATCH', '引擎语义版本不同，不能自动重放');
+    const actions = typeof oldId === 'string' ? replacements[oldId] ?? old!.actions : [oldId.action];
+    if (typeof oldId !== 'string' && core.definition.round) {
+      const inputs = oldId.action.authorInputs;
+      actions[0] = { ...oldId.action, authorInputs: {
+        ...(inputs && typeof inputs === 'object' && !Array.isArray(inputs) ? inputs : {}),
+        solveRound: nextRound(core.definition, state, oldId.floor),
+      } };
+    }
     const cached = prefix[index];
-    const reusable = cached && cached.parentId === parent && canonical(cached.binding) === canonical(old.binding)
-      ? cached : options.reuseUnchanged && index > 0 && old.parentId === oldIds[index - 1] ? old : undefined;
+    const reusable = cached && cached.parentId === parent && canonical(cached.binding) === canonical(binding)
+      ? cached : options.reuseUnchanged && index > 0 && old && old.parentId === oldIds[index - 1] ? old : undefined;
     let commit: Commit;
     if (reusable && reusable.genesisId === anchor.genesisId && reusable.baseHash === anchor.stateHash
         && canonical(actions) === canonical(reusable.actions)) {
@@ -122,9 +134,9 @@ export async function replay(core: SolveCore, archive: Archive, oldIds: string[]
         const result = await applyAction(core, clone(action), state);
         state = result.state; feedback.push(...result.feedback); Object.assign(aliases, result.aliases);
       }
-      commit = await buildCommit(next, parent, anchor.genesisId, before, state, old.binding, actions, feedback, aliases, '');
+      commit = await buildCommit(next, parent, anchor.genesisId, before, state, binding, actions, feedback, aliases, '');
     }
-    commit.textDigest = old.textDigest;
+    if (old) commit.textDigest = old.textDigest;
     completed.push(commit);
     next.commits[commit.id] = commit; next.heads[headKey(commit.binding)] = commit.id; parent = commit.id;
     options.onProgress?.(index + 1, oldIds.length);

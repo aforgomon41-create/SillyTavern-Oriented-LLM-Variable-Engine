@@ -61,8 +61,25 @@ interface ChatHeader { chat_metadata: Record<string, any>; user_name?: string; c
 type ChatFile = [ChatHeader, ...HostMessage[]];
 type HeaderArchive = Omit<Archive, 'commits'>;
 
+/** The sole greeting can lose its last record when the player deletes a
+ * swipe. Require an exact one-slot deletion of previously saved choices. */
+function isGreetingSwipeRemoval(previous: HostMessage, next: HostMessage, key: string): boolean {
+  const before = previous.swipes, after = next.swipes;
+  if (!before || !after?.length || before.length !== after.length + 1 || next.is_user || next.is_system ||
+      next.mes !== after[next.swipe_id ?? 0]) return false;
+  return before.some((_, removed) => {
+    const pointer = previous.swipe_info?.[removed]?.extra?.[key] ??
+      (removed === (previous.swipe_id ?? 0) ? previous.extra?.[key] : undefined);
+    return Boolean(pointer?.headId || pointer?.ref) && after.every((text, i) => {
+      const prior = i < removed ? i : i + 1;
+      const saved = previous.swipe_info?.[prior]?.extra?.[key];
+      return text === before[prior] && !saved?.headId && !saved?.ref;
+    });
+  });
+}
+
 /** Keep ancestors of surviving revisions when a native deletion removes their original carrier. */
-export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[], storageKey = 'solve'): boolean {
+export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[], storageKey = 'solve', affectedHeads?: Set<string>): boolean {
   const extras = messages.flatMap(m => [m.extra, ...(m.swipe_info ?? []).map(s => s.extra)]).filter(e => e?.[storageKey]);
   const owners = new Set(extras.map(e => headKey(e![storageKey])));
   const grouped = commitsByOwner(archive), nearest = new Map<string, string | null>(), orphanNext = new Map<string, string | null>();
@@ -91,7 +108,7 @@ export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[
     const carried = new Set<string>();
     for (const start of starts) {
       let cursor = firstOrphan(start);
-      if (cursor && start === saved.headId) selectedGap = true;
+      if (cursor && start === saved.headId) { selectedGap = true; affectedHeads?.add(start); }
       while (cursor && !carried.has(cursor)) {
         carried.add(cursor); records[cursor] = clone(archive.commits[cursor]!); cursor = orphanNext.get(cursor) ?? null;
       }
@@ -177,6 +194,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   onNotice?: (code: string, message: string) => void;
   /** Told when a native save was allowed through in degraded mode because floor storage was missing/corrupted. */
   onDegraded?: (code: string, message: string) => void;
+  onNativeConfirmed?: (verified?: Archive) => void;
   /** Commits this page has sent to disk (even if the save was not confirmed). */
   private written = new Set<string>();
   markDeletion(): void { this.deletionSeen = true; }
@@ -337,7 +355,9 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     const untainted = body.chat[0]?.chat_metadata?.tainted !== true;
     const replacingSoleGreeting = body.chat.length === 2
       && (untainted || (remote?.length === 2 && !this.deletionSeen));
-    if (replacingSoleGreeting && archive && Object.keys(archive.commits).length && !Object.keys(incoming?.commits ?? {}).length)
+    if (replacingSoleGreeting && archive && Object.keys(archive.commits).length && !Object.keys(incoming?.commits ?? {}).length &&
+        (untainted || !remote?.[1] || archive.sessionId !== incoming?.sessionId ||
+          remoteHash !== this.nativeBaseline || !isGreetingSwipeRemoval(remote[1], body.chat[1], key)))
       fail('ARCHIVE_OWNERSHIP', `原生重新创建开场消息将丢失全部 ${key} 历史，已阻止保存；请重载聊天，或另开新聊天修改开场`);
     if (remoteHash !== this.nativeBaseline && incomingHash !== remoteHash) {
       const conflict = covers(incoming, archive, this.written);
@@ -357,6 +377,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       this.baseline = verifiedHash;
       this.nativeBaseline = verifiedHash;
       this.deletionSeen = false;
+      this.onNativeConfirmed?.(verified);
     } catch (error) {
       const code = describeError(error).code;
       if (code === 'STORAGE_MISSING' || code === 'STORAGE_HEAD_MISMATCH') {
@@ -574,6 +595,11 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     const record = draft.archive.commits[draft.commit.id];
     if (!record || canonical(record) !== canonical(draft.commit)) fail('PENDING_INVALID', '候选提交与归档记录不一致');
     if (this.joint && draft.commit.actions.at(-1)?.actionId === this.joint.actionId) return this.joint.stage(draft);
+    // The target may stay selected while an earlier swipe changes during
+    // the write lock or disk read. Do not apply that result to another chain.
+    const selection = this.ctx().chat.map(m => ({
+      swipe: m.swipe_id ?? 0, head: m.extra?.[key]?.headId, text: m.mes,
+    }));
     await measure(this.performance, 'adapter.save', () => this.lock(kernelWriteLockKey(draft.binding.chatId), async () => {
       this.assertCurrent(draft.binding);
       const sourceMessage = this.ctx().chat.find(m => m.extra?.[key]?.messageId === draft.binding.messageId);
@@ -608,6 +634,10 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
             fail('SOURCE_TEXT_CHANGED', '重放期间原正文或回复版本已改变');
           }
         }
+        if (chat.length !== selection.length || selection.some((s, i) => {
+          const m = chat[i]!;
+          return (m.swipe_id ?? 0) !== s.swipe || m.extra?.[key]?.headId !== s.head || m.mes !== s.text;
+        })) fail('STALE_BINDING', '保存期间聊天内容或候选回复已变化，请核对后重试');
       };
       const remote = await this.readFile();
       const remoteArchive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key) : undefined;
