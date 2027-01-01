@@ -1,17 +1,16 @@
 /**
  * Quick buttons above the tavern's input (where 酒馆助手 puts script buttons, as MVU does): repair actions for the
- * current chat. Which ones show is a preference of this browser (⚙ 设置 › 快捷按钮).
+ * current chat. Visibility follows saved browser preferences.
  */
 
-export type ButtonId = 'reprocess' | 'replay' | 'rebuild' | 'generate' | 'retry' | 'debug';
+export type ButtonId = 'reprocess' | 'replay' | 'rebuild' | 'generate' | 'retry';
 export interface ButtonSpec { id: ButtonId; label: string; icon: string; desc: string; on: boolean }
 export const BUTTONS: ButtonSpec[] = [
   { id: 'reprocess', label: '重新处理变量', icon: 'fa-rotate-right', on: true, desc: '重新读取最新一条回复里的变量操作并计算。没处理到、处理出错时用。' },
   { id: 'replay', label: '重放', icon: 'fa-forward-step', on: true, desc: '输入楼层号，从那一楼往后按正文重新计算变量。改过早先的回复后用。' },
   { id: 'rebuild', label: '重建', icon: 'fa-screwdriver-wrench', on: true, desc: '放弃没保存的操作，按聊天记录重建当前变量，再补处理最新回复。卡住、反复报错时用。' },
-  { id: 'generate', label: '单独生成变量', icon: 'fa-wand-magic-sparkles', on: true, desc: '让模型只根据最新回复写变量操作，写进这条回复后计算。正文模型忘了写操作块时用（用「变量更新」里选的模型，默认是当前连接）。' },
+  { id: 'generate', label: '单独生成变量', icon: 'fa-wand-magic-sparkles', on: true, desc: '让模型只根据最新回复写变量操作，写进这条回复后计算。正文模型忘了写操作块时用。' },
   { id: 'retry', label: '重试保存', icon: 'fa-floppy-disk', on: true, desc: '有操作没保存成功时出现。SOLVE 会先自动重试，仍不成功才需要点它。' },
-  { id: 'debug', label: 'SOLVE 调试', icon: 'fa-bug', on: false, desc: '打开调试面板（也在魔法棒菜单里）。' },
 ];
 export const BUTTON_PREFS = 'solve.buttons.v1';
 export const BUTTONS_EVENT = 'solve:buttons-prefs';
@@ -26,7 +25,7 @@ interface ControllerLike {
   retryPending(): Promise<unknown>;
   generateOperations(request?: (prompt: string, signal: AbortSignal) => Promise<string>, index?: number): Promise<{ operations: number }>;
 }
-export interface ButtonsHost { controller(): ControllerLike | undefined; onSessions(listener: () => void): () => void; openDebug(): void }
+export interface ButtonsHost { controller(): ControllerLike | undefined; onSessions(listener: () => void): () => void }
 
 const read = <T,>(scope: any, key: string, fallback: T): T => { try { return JSON.parse(scope.localStorage?.getItem(key) ?? 'null') ?? fallback; } catch { return fallback; } };
 export const buttonPrefs = (scope: any): ButtonPrefs => read<ButtonPrefs>(scope, BUTTON_PREFS, {});
@@ -41,7 +40,6 @@ export function installButtons(scope: any, host: ButtonsHost): () => void {
   const toast = (kind: 'success' | 'error' | 'info', text: string) => { try { scope.toastr?.[kind](text, 'SOLVE'); } catch { /* no toasts */ } };
   const run = async (id: ButtonId) => {
     const c = host.controller();
-    if (id === 'debug') { host.openDebug(); return; }
     if (!c) { toast('info', '当前聊天没有启用 SOLVE'); return; }
     if (busy.has(id)) return;
     let index: number | undefined;
@@ -88,7 +86,7 @@ export function installButtons(scope: any, host: ButtonsHost): () => void {
       const el = doc.createElement('div');
       el.className = 'menu_button menu_button_icon interactable'; el.tabIndex = 0; el.setAttribute('role', 'button');
       el.dataset.solveButton = b.id; el.title = b.desc;
-      const off = busy.has(b.id) || (!!status?.generating && b.id !== 'debug');
+      const off = busy.has(b.id) || !!status?.generating;
       if (off) el.setAttribute('aria-disabled', 'true');
       el.setAttribute('style', `flex:none;white-space:nowrap;margin:0;padding:3px 8px;min-height:unset;font-size:calc(var(--mainFontSize) * .85);${off ? 'opacity:.5;pointer-events:none;' : ''}`);
       const i = doc.createElement('i'); i.className = `fa-solid ${busy.has(b.id) ? 'fa-spinner fa-spin' : b.icon}`;

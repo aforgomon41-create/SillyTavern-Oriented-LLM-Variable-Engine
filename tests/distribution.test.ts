@@ -105,6 +105,6 @@ test('真实overswipe保留旧正文和extra时，新回复从父状态开始并
   message.extra = structuredClone(message.swipe_info![0]!.extra);
   await env.emit('swipe', 1);
   assert.equal(controller.getValue('@alice.hp'), 85);
-  assert.ok(notifications > 0, 'Swipe恢复后需要通知调试面板');
+  assert.ok(notifications > 0, 'Swipe恢复后需要通知订阅者');
   controller.dispose();
 });

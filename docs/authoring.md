@@ -200,7 +200,7 @@ SOLVE.getGuide('combat');            // 仅combat模块的适用指南
 SOLVE.controller.getGuide('combat'); // 同一结果
 ~~~
 
-对应宏为{{solve_guide}}和{{solve_guide::combat}}，已停止的载体入口和未就绪聊天不能读取有效指南。独立操作模型请求也使用同一筛选器。指南读取不写变量、不新增历史提交，修改世界书不会热替换旧聊天的指南。完整示例见 examples/conditional-guides.ts；这是按状态选择指南，不包含宿主原生世界书关键词扫描或会话内指南正文热更新。
+对应宏为{{solve_guide}}和{{solve_guide::combat}}，已停止的载体入口和未就绪聊天不能读取有效指南。独立操作模型请求也使用同一筛选器。指南读取不写变量、不新增历史提交，修改世界书不会热替换旧聊天的指南。按状态选择指南的功能不包含宿主原生世界书关键词扫描或会话内指南正文热更新。
 
 ## Facet 扩展与生命周期
 
@@ -267,13 +267,3 @@ result.definition 是可交给现有引擎的可执行定义。result.ir 是冻�
 新入口把实际开局数据摘要加入定义指纹。更改世界书开局、模板、结构或扩展版本后得到新定义，不能静默接管旧聊天。手工入口的旧聊天继续注册原定义；registerWorldInfo 的旧聊天使用归档声明配合原 JS 包恢复。缺包时沿用只读归档检查。首次把既有卡从普通 compile 切换到新作者入口，也要保留旧注册包，并另开聊天使用新定义，不自动迁移历史。
 
 手工入口在 compileAuthorDefinition 调用时收集，registerWorldInfo 在新聊天首次绑定时收集；恢复使用归档声明或原定义，Patch Restore 不读取当前世界书、不运行作者收集器。Replay 继续使用已绑定定义和原操作。指南正文和条件声明按首次编译固定，读取时根据当前已确认状态筛选；尚未接入宿主原生关键词触发和指南正文热更新。
-
-## 完整示例
-
-- examples/simple-definition.ts：只有生命值的最小定义与受伤操作。
-- examples/rpg-definition.ts：购买时把扣钱和移动物品放入同一个原子组。
-- examples/modular/：结构与拓扑、世界书初始数据/模板/预制/指南、模块与引用的多文件定义。
-- examples/inline-authoring.ts：内联人物字段，以及复用物品结构的背包/商店原子购买。
-- examples/authoring-workflow/：结构、世界书和自定义元信息/标签 Facet 分文件编写，视图添加派生显示字段。
-
-构建后从 author-examples.js 导入原有示例，或 inlinePersonDefinition、inlineShopDefinition、inlineBuySword、compileInlineWorkflowExample。构建包检查会执行人物初始化、原子购买和多文件工作流，核对实际状态、条件指南和投影；这些示例不调用模型、不访问真实聊天。

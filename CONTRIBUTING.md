@@ -1,6 +1,6 @@
 # 参与 SOLVE 开发
 
-当前版本为 0.9.0，运行环境为 Node.js 22 或更新版本。接手前先阅读当前状态和文档目录，确认任务涉及的能力与验证范围。[当前状态](docs/implementation-status.md) · [文档目录](docs/README.md)
+当前版本为 0.10.0-dev.1，运行环境为 Node.js 22 或更新版本。接手前先阅读当前状态和文档目录，确认任务涉及的能力与验证范围。[当前状态](docs/implementation-status.md) · [文档目录](docs/README.md)
 
 ## 准备开发环境
 
@@ -13,13 +13,7 @@ npm ci
 npm run check:portable
 ```
 
-自动检查覆盖类型、Node 回归、三个载体的构建和构建包运行。需要查看演示页面时执行下面的命令，再打开终端给出的本机链接。
-
-```sh
-npm run dev
-```
-
-演示使用内存聊天宿主。真实 SillyTavern 验收需要另外准备本机 1.19.x 环境和专用测试角色。[浏览器验收](docs/browser-acceptance.md)
+自动检查覆盖类型、Node 回归、三个载体的构建和构建包运行。真实 SillyTavern 验收需要另外准备本机 1.19.x 环境和专用测试角色。[浏览器验收](docs/browser-acceptance.md)
 
 ## 分工与提交
 

@@ -1,60 +1,19 @@
 # SOLVE · SillyTavern-Oriented-LLM-Variable-Engine
 
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-365c49.svg)](LICENSE)
-[![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-647063.svg)](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0)
+当前开发版为 **0.10.0-dev.1**，面向 SillyTavern 1.19.x 单角色聊天。SOLVE 负责校验和执行模型给出的变量操作，保存变更历史，并在切换回复、分支或重开聊天时恢复状态。
 
-本项目以 **SOLVE Kernel v1** 为主。预设、脚本和角色卡作者可以直接使用[独立内核包](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/download/v0.9.0/SOLVE-kernel-0.9.0.zip)，或通过[在线加载器](docs/kernel-components.md)接入。使用预设自带的 SOLVE 时，请按预设说明安装。需要现成状态栏和调试台的玩家可选下方的完整版。
+## 接入
 
-面向 **SillyTavern 1.19.x 单角色聊天**的结构化变量引擎。模型在回复里输出 JSON 操作，引擎按数据结构校验并执行，结果随聊天保存，删楼、切换回复、分支都能准确回到对应状态。玩家在状态栏里查看和修改变量，作者用声明式的数据结构描述字段、规则和状态栏布局。
+- **预设和脚本作者**优先使用 [Kernel v1](docs/kernel-components.md)。每个调用方可以使用独立的命名空间。
+- 也可以使用[原生扩展、动态导入或卡内嵌脚本](docs/distributions.md)。这些入口提供共享运行时、提示词注入和快捷修复，数据结构由作者注册。
+- 使用已集成 SOLVE 的预设时，请遵循对应的安装说明，避免重复加载。
 
-![酒馆里的 SOLVE 状态栏：角色页](docs/images/statusbar-desktop-role.jpg)
+## 从 v0.9.0 升级
 
-| 社交页（电脑） | 角色页（手机） |
-| --- | --- |
-| ![社交页](docs/images/statusbar-desktop-social.jpg) | ![手机角色页](docs/images/statusbar-mobile-role.jpg) |
+当前开发分支已移除内置数据结构、auto.js、两套调试台、状态栏、结构制作器、图片与音乐集成、示例工程和设计预览。现有聊天文件不会因此被清空。旧聊天若依赖内置结构，请先备份并继续使用 [v0.9.0](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0)，直到有兼容的作者定义。自定义定义中的图片和音乐链接可作为普通变量保留。
 
-当前版本 **0.9.0**（正式版）。截图为本机酒馆实际页面，使用官方数据结构和示例数据。界面设计预览（含进入聊天检测等尚未接入酒馆的部分）：[设计预览](https://aforgomon41-create.github.io/sillytavern-kami-preset/solve/preview/)。
-
-## 安装
-
-1. 从 [Releases](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0) 下载 `SOLVE-native-0.9.0.zip`。
-2. 解压到酒馆的第三方扩展目录 `public/scripts/extensions/third-party/`，得到独立的 `solve/` 文件夹，`manifest.json` 直接位于其中。
-3. 重载酒馆，左下角魔法棒菜单里出现 **SOLVE 设置**、**SOLVE 调试**、**SOLVE 结构制作** 三个入口。
-
-另有 dynamic（托管 `solve/` 目录，作者脚本导入 `dynamic.js`；只用官方数据结构时，角色脚本里一行 `import '…/auto.js'` 即可）和 embedded（酒馆助手脚本 JSON）两种分发，三种用同一份构建，见 [分发与安装](docs/distributions.md)。每个包都附带对应的 `SOURCE_CODE.zip`。
-
-## 快速开始：用官方数据结构
-
-官方数据结构给没有自带变量的角色卡补上一套开箱即用的变量：角色（属性、能力、状态、动机、关系）、物品与货币、地点与地图、势力、建筑、设定与伏笔、时间天气和场景情绪。规格见 [官方数据结构](docs/official-structure.md)。
-
-在酒馆助手里给角色卡加一个脚本（每次页面加载运行一次）：
-
-```js
-await SOLVE.register(SOLVE.compileStructure(SOLVE.officialStructure), { characters: ['角色文件名.png'] });
-```
-
-给模型看的内容（操作说明、数据结构、指南、当前变量、上轮反馈）由 SOLVE 在每次生成前自动注入，不用手写。位置和开关在 ⚙ 设置 › 变量更新 › 提示词注入里调（最前面、并入系统提示末尾、聊天记录之前、聊天记录中某个深度、并入玩家最后一句、最末尾），默认：操作说明、数据结构和指南放在聊天记录之前，变量放在聊天记录倒数第 2 条之前，反馈放在最后。想自己决定放在哪里，也可以在角色描述、世界书或预设里写宏，写了的那一段就不再自动注入：
-
-```text
-{{solve_SOP}}
-{{solve_schema}}
-{{solve_guide}}
-当前变量：{{solve_toon}}
-```
-
-开始聊天后，模型可以在同一条回复里分段写多个 `<solve_operate>` 操作块，也可以集中写在末尾。SOLVE 按出现顺序合并为一批操作，执行后更新状态栏，保留原始正文。个别块无法解析时会跳过并标明位置，其他有效块继续执行。需要一起成功或一起撤回的操作请放在同一 `$group` 中。
-
-扩展不会自动给未注册的角色卡启用 SOLVE；进入聊天时自动检测卡片自带变量（MVU / ERA / SOLVE）并询问是否使用默认结构的功能正在做，界面见设计预览。
-
-## 状态栏
-
-状态栏按数据结构里声明的布局渲染，任何符合标准的结构都能显示，不只官方结构。
-
-- **横条 / 按钮 / 面板**：平时是一条显示地点、时间、天气、在场角色的横条，可收成按钮；点开是面板。电脑上是侧栏导航，手机上是底部弹出的页签。
-- **页面**：人物卡（立绘、量表、状态、效果、货币、属性、能力、背包、任务、档案）、关系图与人物列表、地图、图鉴、势力、设定、建筑等，由作者在结构里组合。
-- **玩家操作**：作者允许的字段可以直接改，按钮可以使用、装备、交给、丢弃，可以新建条目；操作先预演再提交，记入聊天，下一轮以一句旁白告诉模型，可以撤销。
-- **⚙ 设置**：模块开关、清单上限、变化上限（按聊天保存）；剧透显示、皮肤、背景音乐与自己的曲目（本机）。「变量更新」里的提示词注入已生效；「数据结构」和更新方式、独立操作模型的设置目前只有界面，开关还不生效。
-- **皮肤**：有卡密预设时跟随它的皮肤，单独使用时用 SOLVE 自带的皮肤；支持浅色和深色。
+作者使用 [定义与世界书接口](docs/authoring.md) 注册数据结构，通过 [控制器 API](docs/debug-api.md) 读取、订阅、提交和恢复变量。需要自己处理展示和交互。
 
 ## 变量操作
 
@@ -98,20 +57,9 @@ readonly/internal 是披露策略，不是写权限。`@` 只标记投影中的�
 
 ## 给作者
 
-- **数据结构**：`compileStructure` 把 JSON 可序列化的字段树编译成定义，显示名、剧透等级、控件和状态栏布局不进入定义指纹。格式见 [官方数据结构 §11](docs/official-structure.md)，可以从官方结构改起。
-- **作者工具与世界书**：`SOLVE.author()` 内联规则、多文件组合、世界书 `[SOLVE:…]` 条目、条件指南和 Facet，见 [作者接入](docs/authoring.md)。
-- **更新方式**：随正文输出，或独立操作模型（独立连接预设或自定义请求函数，支持超时与取消），在注册时用 `attach: { mode }` 指定。
-- **结构制作**：可视化编辑字段蓝图、模块、状态栏布局、交互、提示词、视图、开局数据和音乐，从左下角魔法棒菜单 › SOLVE 结构制作 打开；目前从官方数据结构起步，成果下载为 .js / .json，直接写进世界书还没接通。
-
-注册后切换聊天会自动恢复（页面上有 SOLVE 界面时，还没有存档的聊天先弹窗让玩家选结构，见下）；旧聊天按定义指纹寻找原版本；缺少时，优先在当前定义下逐条重算接管，若新增/删减字段则自动平滑迁移并保留已有进度，仅对已有字段执行规则不兼容的改严变化拒绝。指纹只包含影响执行结果的规则，模块指南、显示名、条件指南等提示词文字不进入指纹。`SOLVE.attach()` 可单次手动绑定，`SOLVE.detach()` 停止自动绑定。控制器方法：`processMessage(index)`、`submit(batch, {actionId, index})`、`setModule(name, enabled)`、`setSettings(patch)`、`replayMessage(index)`、`replayFrom(index)`、`dispose()`。
+可用 `compileStructure` 编译自定义字段树，也可以直接注册 Zod 定义。注册后按角色和定义指纹匹配聊天。已有存档需要兼容的数据结构，不能仅靠安装引擎恢复。
 
 作者函数与历史：输入 schema 的 transform 只在输入边界运行；跨字段规则用 `validateState`。时间、随机数、远程结果在调用前准备并以 authorInputs 归档，Replay 复用这些值，Restore 不执行作者函数或模型请求。函数行为变化时必须更新定义版本。
-
-## 调试面板与结构制作
-
-左下角魔法棒菜单 › **SOLVE 调试** 打开调试面板：概览、状态、历史、操作台（预演与提交）、提示词、结构、日志；没绑定时显示原因和已注册的定义。**SOLVE 结构制作** 打开结构制作：从官方数据结构起步修改字段、模块、状态栏布局、交互、提示词、视图、开局数据和音乐，检查后下载为角色脚本（.js）或 JSON；直接写进世界书还没接通。**SOLVE 设置** 打开状态栏的设置页（当前聊天没启用 SOLVE 时会提示）。
-
-旧版调试工作台仍可用 `SOLVE.openDebugger()` 打开：状态树与路径查询、操作预演与提交、历史对比与重放、上下文预览（JSON/TOON/指南/操作说明/反馈/独立操作提示词，带字数）、诊断日志与报告。查询和预演不保存聊天；报告里可能含变量值，分享前请检查。接口见 [调试 API](docs/debug-api.md)。
 
 ## 酒馆助手变量
 
@@ -128,44 +76,8 @@ readonly/internal 是披露策略，不是写权限。`@` 只标记投影中的�
 
 切换回复会同步活跃快照；预演不写入。保存失败时保留上次确认状态，`ready` 标为 false。楼层默认格式为 3，也可在所有设备升级后选择[精简格式 4](docs/storage-format.md)，JSON Patch 是唯一正式变更格式；旧聊天自动无损迁移。请通过操作 API 修改正式状态，脚本读取方式见 [调试 API](docs/debug-api.md#酒馆助手标准变量)。
 
-## 开发
+## 开发与验证
 
-要求 Node.js 22 或更新版本。
+需要 Node.js 22 或更新版本。在仓库根目录运行 `npm ci` 和 `npm run check:portable`。运行 `npm run build:pages`、`npm run package`、`npm run test:release` 可生成并核对分发包。
 
-```sh
-npm ci
-npm run check      # 类型、全部回归（284 项）、三载体构建与 Bundle 验证
-npm run dev        # 本机调试工作台演示，默认 http://127.0.0.1:4173/debug.html?demo=1
-npm run package    # 打包到 artifacts/releases/<版本>/
-npm run test:release
-```
-
-真实酒馆验收脚本在 `scripts/live-*.mjs`（需要本机测试酒馆和假模型，用法见各脚本开头）。
-
-| 目的 | 入口 |
-| --- | --- |
-| 参与开发、Agent 固定分支和合并 | [协作指南](CONTRIBUTING.md) |
-| 编写角色定义、世界书和条件指南 | [作者接入](docs/authoring.md) |
-| 官方数据结构与结构描述格式 | [官方数据结构](docs/official-structure.md) |
-| 设计、接口、验收和交付文档 | [文档目录](docs/README.md) |
-| 完成情况与接手任务 | [当前状态](docs/implementation-status.md) |
-| 变更记录 | [CHANGELOG](CHANGELOG.md) |
-
-## 当前边界
-
-- 已验证 SillyTavern 1.19 单聊（兼容检查放宽至 1.18+，低于时仅提示不硬阻塞）；原生保存采用轻量串行对齐与提示，不阻塞酒馆原生保存或未绑定聊天。
-- 进入聊天时的变量框架检测（自动识别无变量卡与 MVU/ERA 避让）及未绑定状态下全局「SOLVE 设置」已接通；玩家可选的独立操作模型界面已就绪，核心调度仍在完善。
-- 结构制作只能从官方数据结构起步，不能直接写进世界书；自制视图（视图页）引擎还不读取。
-- 同一页面多个版本的 SOLVE 会自动由高版本接管旧版本并给出提示（不再整页崩溃）；浏览器、IndexedDB 和真实保存的大规模长期回归仍在推进。
-
-实施规范：`docs/backend-design.md`。主企划保留原文件名。
-
-## 开源协议
-
-从 **0.7.1** 开始，本项目采用 **[GNU AGPL v3，仅限第 3 版（AGPL-3.0-only）](LICENSE)**，具有强互惠性（通常称“开源传染力”）：分发修改版或构成同一程序的衍生作品时，需按协议提供对应源码并保留相同许可；修改版若支持通过网络与用户交互，还须向这些用户显著提供免费获取该版本对应源码的机会。协议允许商用。
-
-源码与构建入口见本仓库，面板页脚提供源码及协议链接。独立作品仅与本项目一同存放、普通聊天数据或单纯使用本项目，并不会因此自动全部改为 AGPL；具体范围以协议正文为准。分发或部署修改版时，应提供自己的实际对应源码，不能只链接未修改的上游版本。详见 [授权与版本说明](docs/licensing.md)。
-
-**已发布的 0.7.0 曾采用 Apache-2.0，已授出的许可无法追溯撤回。** 其标签与历史安装包保留原许可；当前版本和后续版本以各自声明为准。
-
-第三方依赖继续遵循各自协议。浏览器构建包中的 `THIRD_PARTY_NOTICES.txt` 保留所包含依赖的授权内容，项目声明见 [NOTICE](NOTICE)。
+[文档目录](docs/README.md) · [存储格式](docs/storage-format.md) · [性能记录](docs/performance.md) · [贡献指南](CONTRIBUTING.md) · [许可](LICENSE)

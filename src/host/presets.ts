@@ -2,7 +2,7 @@
  * 设置存档: a structure's per-chat settings (module switches, list caps, per-change limits) saved so that a new chat
  * can start with them instead of the structure's defaults. Kept in the tavern's extension settings (the account, on
  * every device), per structure id:
- *   · named sets the player saved (⚙ 设置 › 设置存档);
+ *   · named sets the player saved;
  *   · 「上次的设置」, recorded every time the player changes these settings in any chat of that structure.
  */
 import type { SettingsPatch } from '../types.js';

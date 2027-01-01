@@ -391,7 +391,7 @@ export class SillyTavernController {
     if (this.cache) {
       let drafts: import('../types.js').SaveDraft[] | undefined;
       await this.useCache(async cache => { drafts = await cache.loadPending(archive!.sessionId); });
-      if (drafts && !Array.isArray(drafts)) { this.pendingImportError = '本地草稿格式无效，可在调试面板中放弃'; this.record('PENDING_INVALID', this.pendingImportError, 'warning'); }
+      if (drafts && !Array.isArray(drafts)) { this.pendingImportError = '本地草稿格式无效，检查备份后可用 discardPending() 放弃'; this.record('PENDING_INVALID', this.pendingImportError, 'warning'); }
       if (Array.isArray(drafts) && drafts.length) {
         // A lost response can leave a draft which is already part of the confirmed archive.
         const pending = drafts.filter((d: any) => {
@@ -744,7 +744,7 @@ export class SillyTavernController {
           await this.autoHealFrom(index);
           this.record('AUTO_REPLAY', `楼层 ${index} 已编辑，已自动从这一楼重放`);
         } catch (error) {
-          this.reason = `楼层 ${index} 已编辑，自动重放没有完成：${describeError(error).message}。可以在调试面板的历史里修正后重放`;
+          this.reason = `楼层 ${index} 已编辑，自动重放没有完成：${describeError(error).message}。请修正操作后重新执行重放`;
           this.notify(); throw error;
         }
       }).catch(onError);
@@ -837,7 +837,7 @@ export class SillyTavernController {
   async intercept(chat: { mes: string }[], _contextSize?: number, _abort?: (immediate: boolean) => void): Promise<void> {
     if (this.context().chatId !== this.chatId) return;
     await this.beforeRequest(false);
-    // Player actions reach the model as one line of narration (what they did in the status bar); operations never do.
+    // Player actions reach the model as one line of narration; operations never do.
     if (this.blockTags !== false) {
       const tags = this.blockTags;
       for (const message of chat) message.mes = promptText(message.mes, tags);
@@ -971,7 +971,7 @@ export class SillyTavernController {
     this.processing = settled.catch(() => undefined);
     return settled;
   }
-  /** ⚙ 设置 › 变量更新 of this browser, once the player saved any (otherwise the card's attach options decide). */
+  /** Saved update preferences of this browser, once the player saved any (otherwise the card's attach options decide). */
   private updatePrefs(): OperatorPrefs | undefined {
     if (this.namespace !== 'solve') return undefined;
     const scope = globalThis as any;
@@ -1046,7 +1046,7 @@ export class SillyTavernController {
     if ((globalThis as any).SillyTavern?.getContext) return prefsRequest(globalThis, prefs ?? readOperatorPrefs(globalThis), tags);
     fail('OPERATOR_NOT_CONFIGURED', '需要操作模型的独立连接预设或请求函数');
   }
-  /** Last operator request (⚙ 设置 › 变量更新 › 最近一次). */
+  /** Last operator request. */
   lastOperator?: { ok: boolean; at: number; ms?: number; chars?: number; error?: string };
   private toastOperator(kind: 'info' | 'error' | 'clear', text = ''): void {
     if (!this.toastWarnings) return;
@@ -1197,7 +1197,7 @@ export class SillyTavernController {
     return this.submitUser({ actionId: options.actionId ?? id('action'), kind: 'module', source: 'user', module, enabled }, options.index);
   }
   /**
-   * Revert the latest player action on the current reply (status bar 撤销). The archive keeps every revision, so this
+   * Revert the latest player action on the current reply. The archive keeps every revision, so this
    * re-selects the revision before that action and restores its message text; nothing is recomputed.
    */
   async undoUser(options: { index?: number } = {}): Promise<Commit> {
@@ -1244,7 +1244,7 @@ export class SillyTavernController {
       maxDelta: Object.fromEntries(Object.entries(def.numeric ?? {}).filter(([, rule]) => rule.maxDelta !== undefined).map(([pattern, rule]) => [pattern, { value: state.engineState.settings?.maxDelta?.[pattern] ?? rule.maxDelta!, default: rule.maxDelta! }])),
     };
   }
-  /** Derived values (e.g. WOD transcendence) keyed by JSON pointer, for status bars. */
+  /** Derived values (e.g. WOD transcendence) keyed by JSON pointer, for consumers. */
   getComputed() { return computeAll(this.core.definition, this.getState()); }
   /** Presentation metadata (labels, spoiler levels, widgets, layout) declared by the structure. */
   getDisplay() { return clone(this.core.definition.display ?? {}); }

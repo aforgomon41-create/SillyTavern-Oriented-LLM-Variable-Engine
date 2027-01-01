@@ -7,18 +7,15 @@ import { fail } from '../json.js';
 import { readWorldInfoSelection } from './world-info.js';
 import type { WorldInfoSelection } from './world-info.js';
 import type { Definition } from '../types.js';
-import { closeDebugger, openDebugger } from '../debug/launcher.js';
-import type { DebugTarget } from '../debug/launcher.js';
-import { BgmPlayer } from './bgm.js';
+import { installGate } from './gate.js';
+import { installButtons } from './buttons.js';
 import { installInjection } from './inject.js';
-import type { BgmTrack } from '../types.js';
 import { DEFAULT_BLOCK_TAGS } from '../parser.js';
 import {
   hostWindow,
   installKernel,
   KERNEL_ABI_VERSION,
   KERNEL_FULL_HOOK,
-  KERNEL_FULL_STATE,
   KERNEL_REGISTRY_KEY,
   KERNEL_RELEASE_FULL,
   type NamespaceLease,
@@ -45,7 +42,7 @@ function compareVersion(a: string, b: string): number {
 }
 
 /** Must run in the host realm. Script loaders inject this module into the parent page. */
-export function installRuntime(options: { scope?: any; debugger?: DebugTarget; native?: boolean } = {}) {
+export function installRuntime(options: { scope?: any; native?: boolean } = {}) {
   const scope = options.scope ?? globalThis as any;
   const existingKernel = scope[KERNEL_REGISTRY_KEY] as SolveKernelV1 | undefined;
   if (existingKernel) {
@@ -57,16 +54,15 @@ export function installRuntime(options: { scope?: any; debugger?: DebugTarget; n
     }
     const existing = scope[registryKey] as ReturnType<typeof createRuntime> | undefined;
     if (existing) {
-      existingKernel.upgradeToFull({ debugger: options.debugger, native: options.native });
+      existingKernel.upgradeToFull({ native: options.native });
       existing.configure?.(options);
       return existing.api;
     }
-    // Scenario B: headless Kernel loaded first (e.g. with 'kami' active). Mount Layer 1A in-place without teardown.
-    const mergedOptions = { ...options, debugger: options.debugger ?? existingKernel[KERNEL_FULL_STATE]?.debugger };
-    const runtime = createRuntime(scope, existingKernel, mergedOptions);
+    // Scenario B: headless Kernel loaded first (e.g. with 'kami' active). Mount the shared runtime in-place without teardown.
+    const runtime = createRuntime(scope, existingKernel, options);
     scope[registryKey] = runtime;
     scope.SOLVE = runtime.api;
-    existingKernel.upgradeToFull({ debugger: mergedOptions.debugger, native: mergedOptions.native });
+    existingKernel.upgradeToFull({ native: options.native });
     return runtime.api;
   }
   const existing = scope[registryKey] as ReturnType<typeof createRuntime> | undefined;
@@ -94,44 +90,25 @@ export function installRuntime(options: { scope?: any; debugger?: DebugTarget; n
     const msg = `检测到未接入握手协议的旧版 SOLVE（${legacyVer}），已由 ${engine.VERSION} 接管。`;
     console.warn('[SOLVE] ' + msg);
     try { scope.toastr?.warning(msg, 'SOLVE 已接管', { timeOut: 8000 }); } catch { /* no toasts */ }
-    try { scope.SOLVE.detach?.(); scope.SOLVE.closeDebugger?.(); } catch { /* ignore */ }
+    try { scope.SOLVE.detach?.(); } catch { /* ignore */ }
   }
   const kernel = installKernel({ scope, native: options.native });
   const runtime = createRuntime(scope, kernel, options);
   scope[registryKey] = runtime;
   scope.SOLVE = runtime.api;
-  kernel.upgradeToFull({ debugger: options.debugger, native: options.native });
+  kernel.upgradeToFull({ native: options.native });
   return runtime.api;
 }
-function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: DebugTarget; native?: boolean }) {
+function createRuntime(scope: any, kernel: SolveKernelV1, initial: { native?: boolean }) {
   const publicOptions = <T extends object>(options: T): T => {
     if (Object.hasOwn(options, 'owner') || Object.hasOwn(options, 'priority')) fail('REGISTRATION_OPTIONS', 'owner 和 priority 由载体管理，不能通过此注册入口指定');
     return options;
   };
   let solveLease: NamespaceLease | undefined;
-  let sessions: SolveSessionManager | undefined, target = initial.debugger, native = Boolean(initial.native);
+  let sessions: SolveSessionManager | undefined, native = Boolean(initial.native);
   const providers = new Map<string, Carrier>();
-  let bgm: BgmPlayer | undefined, unwatchController: (() => void) | undefined, unwatchSessions: (() => void) | undefined;
-  // Music follows the bound chat: re-evaluated on every controller change, silent while unbound.
-  const watchMusic = (manager: SolveSessionManager) => {
-    bgm ??= new BgmPlayer(scope, () => {
-      const controller = sessions?.controller;
-      if (!controller) return undefined;
-      try { return { definition: controller.core.definition, state: controller.getState() }; } catch { return undefined; }
-    });
-    let bound: unknown;
-    const rebind = () => {
-      const controller = manager.controller;
-      if (controller !== bound) { unwatchController?.(); bound = controller; unwatchController = controller?.subscribe(() => bgm?.sync()); }
-      bgm?.sync();
-    };
-    unwatchSessions?.(); unwatchSessions = manager.subscribe(rebind); rebind();
-    return manager;
-  };
   const sessionWatchers = new Set<() => void>();
   let injection: ReturnType<typeof installInjection> | undefined;
-  /** Set once the page UI is up (it can ask the player): new chats wait for 选择数据结构. */
-  let gate: { auto?: () => string | undefined } | undefined;
   const manager = () => {
     if (!scope.SillyTavern?.getContext) throw new Error('SOLVE需要在SillyTavern 1.19页面内运行');
     if (!sessions) {
@@ -144,39 +121,17 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
         waitBeforeRequest: true,
         toastWarnings: true,
         enableGate: true,
-        enableStatusBar: true,
-        enableLauncher: true,
-        debugger: target,
       });
-      sessions = watchMusic(solveLease.sessions);
-      // The status bar follows the session manager once it exists (binding changes are announced through it).
+      sessions = solveLease.sessions;
+      installGate(scope, sessions);
+      // The repair button row follows the session manager once it exists (binding changes are announced through it).
       sessions.subscribe(() => { for (const watcher of sessionWatchers) watcher(); });
       for (const watcher of sessionWatchers) watcher();
-      // 随正文输出：生成前把操作说明、指南、变量和反馈注入写正文的模型（按设置 › 变量更新 › 提示词注入）。
+      // 随正文输出：生成前把操作说明、指南、变量和反馈注入写正文的模型。
       injection ??= installInjection(scope, () => sessions?.controller);
-      // The page's catalog: chats can always be bound to the official structure, whichever card is open (archived
-      // official chats resolve by fingerprint; new ones only when the player picks it in 选择数据结构).
-      void sessions.register(engine.compileStructure(engine.officialStructure), { characters: [], owner: 'catalog', priority: -1 })
-        .catch(error => console.warn('[SOLVE] 官方数据结构注册失败', error));
-      if (gate) sessions.setGate(gate);
     }
     return sessions;
   };
-  const music = () => { manager(); return bgm!; };
-  const bgmApi = Object.freeze({
-    status: () => music().status(),
-    setEnabled: (enabled: boolean) => music().setEnabled(enabled),
-    setVolume: (volume: number) => music().setVolume(volume),
-    addTracks: (tracks: BgmTrack[]) => music().addTracks(tracks),
-    removeTrack: (id: string) => music().removeTrack(id),
-    setActive: (id: string) => music().setActive(id),
-    setUseDefaults: (on: boolean) => music().setUseDefaults(on),
-    next: () => music().next(),
-    createCollection: (name: string, tracks?: string[]) => music().createCollection(name, tracks),
-    setInCollection: (id: string, tracks: string[], remove?: boolean) => music().setInCollection(id, tracks, remove),
-    subscribe: (listener: () => void) => music().subscribe(listener),
-  });
-  const launch = () => { if (target) openDebugger(target, scope.document); };
   const getGuide = (tag?: string): string => {
     const controller = manager().controller;
     if (!controller) fail('NOT_BOUND', '当前聊天尚未绑定SOLVE定义');
@@ -194,21 +149,15 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
     });
   };
   let carrierSource: string | undefined = LOADED_FROM;
-  let disposeStatusBar: (() => void) | undefined;
+  let disposeButtons: (() => void) | undefined;
   let unhide: (() => void) | undefined;
   let tornDown = false;
-  /**
-   * Remove Layer 1A (status bar, dialogs, floating button, quick buttons, wand-menu entries, debug panel,
-   * prompt injections, music, and the 'solve' namespace lease). Sibling namespaces hosted on __SOLVE_KERNEL__
-   * keep running untouched; global fetch/interceptor/swipe hooks are only removed when no lease remains.
-   */
+  // Release only this runtime. Other kernel namespaces retain their shared hooks.
   const teardown = (full = true) => {
     if (full && tornDown) return;
     if (full) tornDown = true;
-    try { disposeStatusBar?.(); } catch (error) { console.warn('[SOLVE] 卸载状态栏出错', error); }
-    disposeStatusBar = undefined;
-    unwatchSessions?.(); unwatchController?.(); unwatchSessions = unwatchController = undefined;
-    bgm?.dispose(); bgm = undefined;
+    disposeButtons?.(); disposeButtons = undefined;
+    scope.document?.removeEventListener?.('DOMContentLoaded', mountButtons);
     injection?.dispose(); injection = undefined;
     const lease = solveLease;
     solveLease = undefined;
@@ -217,7 +166,6 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
     if (lease) void lease.dispose();
     for (const watcher of sessionWatchers) watcher();
     if (full) sessionWatchers.clear();
-    closeDebugger();
     unhide?.(); unhide = undefined;
     if (full) {
       if (kernel[KERNEL_FULL_HOOK] === wrappedFullHook) {
@@ -227,7 +175,7 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
       if (scope[registryKey]?.api === api) delete scope[registryKey];
       if (scope.SOLVE === api) delete scope.SOLVE;
       delete scope.__SOLVE_LOADING__;
-      console.info('[SOLVE] 已卸载 Layer 1A，其他命名空间不受影响');
+      console.info('[SOLVE] 已卸载运行时，其他命名空间不受影响');
     }
   };
   const ensureHideHook = () => {
@@ -237,30 +185,19 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
       if (formatter?.addHook) unhide = hideOperationBlocks(formatter, () => !tornDown && scope[registryKey] !== undefined, DEFAULT_BLOCK_TAGS);
     } catch (error) { console.warn('[SOLVE] 隐藏操作块的显示钩子没有装上', error); }
   };
-  const mountStatusBar = () => {
-    if (tornDown || disposeStatusBar || !scope.document?.body || typeof scope.CSSStyleSheet !== 'function' || !('adoptedStyleSheets' in (scope.Document?.prototype ?? {}))) return;
-    disposeStatusBar = () => undefined;
-    void import('./statusbar.js').then(m => {
-      if (tornDown || !disposeStatusBar) return;
-      gate = {};
-      if (scope.SillyTavern?.getContext) manager().setGate(gate);
-      disposeStatusBar = m.installStatusBar(scope, {
-        sessions: () => sessions,
-        onSessions: (listener: () => void) => { sessionWatchers.add(listener); return () => { sessionWatchers.delete(listener); }; },
-        bgm: () => sessions ? bgm : undefined,
-        injection: () => injection?.report(),
-        ...(carrierSource ? { source: carrierSource } : {}),
-      });
-    }).catch(error => { disposeStatusBar = undefined; console.warn('[SOLVE] 状态栏加载失败', error); });
+  const mountButtons = () => {
+    if (tornDown || disposeButtons || !scope.document?.body || !scope.document.querySelector || !scope.setInterval) return;
+    disposeButtons = installButtons(scope, {
+      controller: () => sessions?.controller,
+      onSessions(listener) { sessionWatchers.add(listener); return () => { sessionWatchers.delete(listener); }; },
+    });
   };
-  const mountFullUi = () => {
+  const mountHost = () => {
     ensureHideHook();
-    mountStatusBar();
+    mountButtons();
   };
   const api = Object.freeze({ ...engine, version: engine.VERSION,
-    openDebugger: launch, closeDebugger,
     getGuide,
-    bgm: bgmApi,
     attach(definition: Definition, options: AttachOptions = {}) { return manager().attach(definition, options); },
     register(definition: Definition, options: PublicRegistrationOptions = {}) { return manager().register(definition, { ...publicOptions(options), owner: 'native', priority: 0 }); },
     registerWorldInfo(definition: Definition, options: PublicWorldInfoRegistrationOptions = {}) { return manager().registerWorldInfo(definition, { ...publicOptions(options), owner: 'native', priority: 0 }); },
@@ -273,14 +210,13 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
     distribution() { return { native, providers: [...providers].map(([id, kind]) => ({ id, kind })), ...(carrierSource ? { source: carrierSource } : {}) }; },
     /** What the last generation got from SOLVE's prompt injection (随正文输出). */
     injection() { return injection?.report(); },
-    use(options: { kind: Exclude<Carrier, 'native'>; debugger?: DebugTarget }) {
-      mountFullUi();
+    use(options: { kind: Exclude<Carrier, 'native'> }) {
+      mountHost();
       const owner = `card:${scope.crypto.randomUUID()}`;
       providers.set(owner, options.kind);
-      if (options.debugger) target = options.debugger;
       if (!carrierSource && options.kind === 'embedded') carrierSource = `embedded:${engine.VERSION}`;
       let disposed = false;
-      return Object.freeze({ ...engine, version: engine.VERSION, openDebugger: launch, closeDebugger,
+      return Object.freeze({ ...engine, version: engine.VERSION,
         getGuide(tag?: string) { if (disposed) throw new Error('该脚本入口已停用'); return getGuide(tag); },
         get controller() { return sessions?.controller; }, get sessions() { return readOnlySessions(); },
         async register(definition: Definition, registration: PublicRegistrationOptions = {}) {
@@ -308,16 +244,15 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
       });
     }
   });
-  const configure = (options: { debugger?: DebugTarget; native?: boolean }) => {
-    if (options.debugger) target = options.debugger;
+  const configure = (options: { native?: boolean }) => {
     native ||= Boolean(options.native);
   };
-  const onFullUpgrade = (options: { debugger?: DebugTarget; native: boolean }) => {
+  const onFullUpgrade = (options: { native: boolean }) => {
     configure(options);
-    mountFullUi();
+    mountHost();
   };
   const previousHook = kernel[KERNEL_FULL_HOOK];
-  const wrappedFullHook = (options: { debugger?: DebugTarget; native: boolean }) => {
+  const wrappedFullHook = (options: { native: boolean }) => {
     previousHook?.(options);
     onFullUpgrade(options);
   };
@@ -325,7 +260,7 @@ function createRuntime(scope: any, kernel: SolveKernelV1, initial: { debugger?: 
   configure(initial);
   // Operation blocks stay hidden in the chat whenever SOLVE is on the page (also while a chat is loading or not bound).
   ensureHideHook();
-  if (scope.document?.readyState === 'loading') scope.document.addEventListener('DOMContentLoaded', mountStatusBar, { once: true }); else mountStatusBar();
+  if (scope.document?.readyState === 'loading') scope.document.addEventListener('DOMContentLoaded', mountButtons, { once: true }); else mountButtons();
   console.info(`[SOLVE] ${engine.VERSION} 共享运行时已加载（复用 Kernel ABI v${kernel.abiVersion}）`);
   return { api, configure, teardown: () => teardown(true) };
 }

@@ -1,6 +1,6 @@
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, rm, readFile, readdir, writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { createKernelZodPlugin, FORBIDDEN_KERNEL_INPUTS } from './kernel-build-plugin.mjs';
 const { version } = JSON.parse(await readFile('package.json', 'utf8'));
@@ -11,8 +11,6 @@ const restoreWorker = await build({ entryPoints: ['src/history-worker.ts'], bund
   format: 'iife', platform: 'browser', target: 'es2022', minify: true, define: { __SOLVE_RESTORE_WORKER__: 'undefined' } });
 const builds = [];
 const browserBuild = async options => {
-  // Stylesheets imported by the status bar are bundled as text (they are adopted into its shadow root).
-  if (!options.entryPoints.some(entry => entry.startsWith('src/debug/'))) options = { loader: { '.css': 'text' }, jsx: 'automatic', ...options, define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{"MODE":"production"}', ...options.define } };
   const result = await build({ metafile: true, banner: { js: bannerText }, ...options,
     define: { ...options.define, __SOLVE_RESTORE_WORKER__: JSON.stringify(restoreWorker.outputFiles[0].text) } });
   builds.push(result);
@@ -25,24 +23,13 @@ const browserBuild = async options => {
   return result;
 };
 
-// Fail fast if any stylesheet wrapped in `@layer k.components` has unbalanced braces.
-const assertBalancedCss = (css, file) => {
-  let depth = 0, quote = '', comment = false;
-  for (let i = 0; i < css.length; i++) {
-    const ch = css[i], next = css[i + 1];
-    if (comment) { if (ch === '*' && next === '/') { comment = false; i++; } continue; }
-    if (quote) { if (ch === '\\') { i++; continue; } if (ch === quote) quote = ''; continue; }
-    if (ch === '/' && next === '*') { comment = true; i++; continue; }
-    if (ch === '"' || ch === "'") { quote = ch; continue; }
-    if (ch === '{') depth++;
-    else if (ch === '}' && --depth < 0) throw new Error(`CSS 花括号不配对（多余右括号）：${file}`);
-  }
-  if (depth !== 0) throw new Error(`CSS 花括号不配对（未闭合 ${depth} 层）：${file}`);
-};
-for (const cssFile of ['src/ui/kit-solve/tokens.css', 'src/ui/kit-solve/kit.css', 'src/ui/statusbar/statusbar.css', 'src/ui/debug/debug.css', 'src/ui/builder/builder.css']) {
-  assertBalancedCss(await readFile(cssFile, 'utf8'), cssFile);
+// Retire previously generated entry points before copying dist into packages or Pages.
+for (const file of ['debug.html', 'debug-inline.html', 'host-preview.html', 'host-preview.js', 'auto.js',
+  'debug.js', 'debug.css', 'rpg-example.js', 'author-examples.js']) {
+  await rm('dist/' + file, { force: true });
+  await rm('dist/' + file + '.map', { force: true });
 }
-
+await rm('dist/docs', { recursive: true, force: true });
 await mkdir('dist', { recursive: true });
 const kernelZodStats = { locales: 0, external: 0, jsonSchema: 0 };
 const kernelBuild = await browserBuild({ entryPoints: ['src/kernel-entry.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/kernel.min.js', minify: true, sourcemap: true, plugins: [createKernelZodPlugin(process.cwd(), kernelZodStats)] });
@@ -89,14 +76,7 @@ await browserBuild({ entryPoints: ['src/host/index.ts'], bundle: true, format: '
 await browserBuild({ entryPoints: ['src/extension.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/index.js', sourcemap: true });
 await browserBuild({ entryPoints: ['src/runtime-entry.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/runtime.js', sourcemap: true });
 await browserBuild({ entryPoints: ['src/dynamic.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/dynamic.js', sourcemap: true });
-await browserBuild({ entryPoints: ['src/auto.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/auto.js', sourcemap: true });
-const panelBuild = await browserBuild({ entryPoints: ['src/debug/app.tsx'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/debug.js', minify: true, sourcemap: true, metafile: true, define: { 'process.env.NODE_ENV': '"production"' } });
-const inlinePanel = await browserBuild({ entryPoints: ['src/debug/app.tsx'], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', outfile: 'dist/inline-debug.js', write: false, minify: true, define: { 'process.env.NODE_ENV': '"production"' } });
-const inlineJs = inlinePanel.outputFiles.find(file => file.path.endsWith('.js')).text;
-const inlineCss = inlinePanel.outputFiles.find(file => file.path.endsWith('.css')).text;
-const inlineHtml = (await readFile('src/debug/index.html', 'utf8')).replace('<link rel="stylesheet" href="./debug.css">', () => `<style>${inlineCss}</style>`).replace('<script type="module" src="./debug.js"></script>', () => `<script>${inlineJs.replaceAll('</script', '<\\/script')}</script>`);
-await writeFile('dist/debug-inline.html', inlineHtml);
-const embedded = await browserBuild({ entryPoints: ['src/embedded-entry.ts'], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', write: false, minify: true, define: { SOLVE_DEBUG_HTML: JSON.stringify(inlineHtml) } });
+const embedded = await browserBuild({ entryPoints: ['src/embedded-entry.ts'], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', write: false, minify: true });
 // The parent realm owns timers and subscriptions even after the importing helper iframe is removed.
 const literal = text => JSON.stringify(text).replaceAll('<', '\\u003c');
 await writeFile('dist/embedded.js', `${bannerText}\nconst SOLVE = (() => {\n  const host = window.parent !== window && window.parent.SillyTavern?.getContext ? window.parent : window;\n  const cmp = (a, b) => {\n    const p = v => String(v ?? '').split(/[^0-9]+/u).filter(Boolean).slice(0, 3).map(Number);\n    const [a0 = 0, a1 = 0, a2 = 0] = p(a), [b0 = 0, b1 = 0, b2 = 0] = p(b);\n    return a0 !== b0 ? a0 - b0 : a1 !== b1 ? a1 - b1 : a2 - b2;\n  };\n  const expected = ${JSON.stringify(version)};\n  if (host.SOLVE?.version && host.SOLVE.version === expected && (host.SOLVE.source ?? 'embedded')) {\n    console.warn('[SOLVE] 检测到同版本 SOLVE 已加载，卡内嵌单文件将复用已有实例（建议仅保留一份载体避免重复加载）');\n  } else {\n    const script = host.document.createElement('script');\n    script.textContent = ${literal(embedded.outputFiles[0].text)};\n    host.document.head.append(script); script.remove();\n  }\n  if (!host.SOLVE?.version || cmp(host.SOLVE.version, expected) < 0) throw new Error('SOLVE内嵌版本过低，请更新后刷新');\n  if (host.SOLVE.version !== expected) console.warn('[SOLVE] 复用页面已有的较新版本 ' + host.SOLVE.version + '（内嵌包为 ' + expected + '）');\n  const lease = host.SOLVE.use({ kind: 'embedded' });\n  window.addEventListener('pagehide', () => { void lease.dispose(); }, { once: true });\n  return lease;\n})();\n`);
@@ -109,19 +89,10 @@ for (const name of [...packages].sort()) {
   for (const license of licenses) notices.push(`${name}@${info.version}\n${await readFile(`${directory}/${license}`, 'utf8')}`);
 }
 await writeFile('dist/THIRD_PARTY_NOTICES.txt', notices.join('\n\n----------------------------------------\n\n'));
-await copyFile('src/debug/index.html', 'dist/debug.html');
-await browserBuild({ entryPoints: ['scripts/host-preview.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/host-preview.js', minify: true });
-await copyFile('scripts/host-preview.html', 'dist/host-preview.html');
-await browserBuild({ entryPoints: ['examples/rpg-definition.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/rpg-example.js', sourcemap: true });
-await browserBuild({ entryPoints: ['examples/authoring-examples.ts'], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', outfile: 'dist/author-examples.js', sourcemap: true });
-await writeFile('dist/manifest.json', JSON.stringify({ display_name: 'SOLVE 变量引擎与调试面板', author: 'SOLVE', version,
+await writeFile('dist/manifest.json', JSON.stringify({ display_name: 'SOLVE 变量引擎', author: 'SOLVE', version,
   loading_order: 50, requires: [], optional: [], js: 'index.js', generate_interceptor: 'solve_generation_interceptor',
   auto_update: false, minimum_client_version: '1.19.0' }, null, 2));
 await mkdir('dist/docs', { recursive: true });
-await mkdir('dist/docs/images', { recursive: true });
-for (const entry of await readdir('docs/images', { withFileTypes: true })) {
-  if (entry.isFile() && /\.(?:png|jpe?g|webp|gif|svg)$/iu.test(entry.name)) await copyFile(`docs/images/${entry.name}`, `dist/docs/images/${entry.name}`);
-}
 await copyFile('README.md', 'dist/README.md');
 await copyFile('CONTRIBUTING.md', 'dist/CONTRIBUTING.md');
 await copyFile('CHANGELOG.md', 'dist/CHANGELOG.md');
@@ -131,4 +102,4 @@ await writeFile('dist/SOURCE_CODE.md', `# SOLVE ${version} corresponding source\
 for (const entry of await readdir('docs', { withFileTypes: true })) {
   if (entry.isFile() && entry.name.endsWith('.md')) await copyFile(`docs/${entry.name}`, `dist/docs/${entry.name}`);
 }
-console.log('已生成动态Import、卡内嵌单文件、原生扩展及React / Radix调试面板。');
+console.log('已生成动态Import、卡内嵌单文件、原生扩展及独立内核。');

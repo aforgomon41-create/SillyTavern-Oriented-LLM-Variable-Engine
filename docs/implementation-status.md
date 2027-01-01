@@ -1,8 +1,8 @@
 # SOLVE 当前实施状态
 
-更新日期为 2027-01-01，当前版本为 **0.9.0**（正式版），上一个公开预览版为 0.9.0-preview.2，实际发布列表以仓库 Releases 为准。协作接手和提交步骤见贡献指南。[协作指南](../CONTRIBUTING.md)
+当前开发版为 0.10.0-dev.1。上一正式版为 0.9.0。
 
-本版以 Kernel v1 为主要接入方式，提供独立内核包，完整载体继续兼容。新增局部读取、按字段订阅、变化查询、同候选合并保存和可选格式 4。见[组件清单](kernel-components.md)和[性能实测](performance.md)。
+本版以 Kernel v1 为主，保留三种宿主载体、提示词注入、变量恢复和诊断接口。内置结构和展示工具已移除。[组件与升级说明](kernel-components.md)
 
 ## 当前能力
 
@@ -22,7 +22,7 @@
 
 - **内核接口 v1.1** 支持多个脚本联合保存。模型多块输入会按序合并、跳过无法解析的独立块并提供位置。重放支持批量保存、进度、取消和同页继续，快照可从最近的有效祖先补算。内核压缩上限调整为 512 KiB，在线清单使用带内容摘要的脚本名。[接口用法](debug-api.md) · [本轮性能对照](performance.md)
 
-- **Kernel v1 无头微内核拆分（`feat/kernel-v1`）**：新增 `src/kernel-engine.ts`、`src/host/kernel.ts`、`src/kernel-entry.ts`、`src/kernel-loader.ts` 与 `scripts/kernel-build-plugin.mjs`；将 `UPDATE_PREFS` 迁出 `inject.ts` 至 `operator.ts`，把 `structure.ts` / `interact.ts` / `selectBgm` 留在上层 `src/index.ts`。完成 `parser.ts`、`projection.ts`（7 宏自定义前缀或 `false`）、`cache.ts`、`variables.ts`、`storage-pointers.ts`（`shiftSwipeVariables` + `rebindSwipeDeletionNamespace`）、`sillytavern.ts`、`native-save.ts`、`world-info.ts`、`controller.ts` 与 `sessions.ts` 全链路命名空间参数化；`install.ts` 改为通过 ABI v1 握手与 `upgradeToFull` 原地挂载 Layer 1A，保持 `'solve'` 旧存档与 `window.SOLVE` 零迁移兼容。`build-pages.mjs` 同步输出 `_site/latest/` 与锁主版本 `_site/kernel-v1/`。
+- **Kernel v1 无头微内核拆分（`feat/kernel-v1`）**：新增 `src/kernel-engine.ts`、`src/host/kernel.ts`、`src/kernel-entry.ts`、`src/kernel-loader.ts` 与 `scripts/kernel-build-plugin.mjs`；将 `UPDATE_PREFS` 迁出 `inject.ts` 至 `operator.ts`，把 `structure.ts` / `interact.ts` 留在上层 `src/index.ts`。完成 `parser.ts`、`projection.ts`（7 宏自定义前缀或 `false`）、`cache.ts`、`variables.ts`、`storage-pointers.ts`（`shiftSwipeVariables` + `rebindSwipeDeletionNamespace`）、`sillytavern.ts`、`native-save.ts`、`world-info.ts`、`controller.ts` 与 `sessions.ts` 全链路命名空间参数化；`install.ts` 改为通过 ABI v1 握手与 `upgradeToFull` 原地挂载 Layer 1A，保留 `window.SOLVE` 及 `'solve'` 命名空间。`build-pages.mjs` 同步输出 `_site/latest/` 与锁主版本 `_site/kernel-v1/`。
 - dev.8 让运行时、保存适配、确认恢复和快照写入共用已验证结果。复用前核对实际 Genesis、完整祖先记录、定义身份和作者声明的摘要。
 - 冷恢复在容量许可时保留末端与父状态，同楼连续操作据此复用原基准。每个验证器最多保留 4 份状态，估算状态 JSON 合计上限为 8 MiB。
 - 当前提交与反馈按需读取，状态对齐只获取提交编号与父链。保存前固定候选，保存后核对归档、正文和变量。
@@ -54,7 +54,7 @@
 4. 完成 PNG 从浏览器下载取得后的文件往返，以及当前开发版的真实模型连接复验。
 5. 核对其他浏览器、第三方保存入口和跨客户端保存的支持范围。
 
-蓝图、可视化状态栏和复杂查询保留在后续规划中。开发规划记录设计背景，具体任务使用本页与对应接口文档界定本次范围。[开发规划](development-plan.md)
+当前以变量内核为主。调试台将另行设计。[早期开发规划](development-plan.md)仅供回顾。
 
 ## 接手与交付
 

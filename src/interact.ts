@@ -1,8 +1,8 @@
 /**
- * Declared player interactions (status bar). A structure field may carry
+ * Declared player interactions. A structure field may carry
  *   · `edit`    — the player may change this value in place (widget from the field type);
  *   · `actions` — buttons on each entry of a collection / on an entity (use, give, go …).
- * Actions are templates over ordinary SOLVE operations: the status bar fills in the placeholders,
+ * Actions are templates over ordinary SOLVE operations: the caller fills in the placeholders,
  * submits the batch as a `source: 'user'` action and the engine validates it like any other write.
  *
  * Placeholders: `{self}` path of the entry, `{id}` its key, `{name}`, `{holder}` / `{holderId}`

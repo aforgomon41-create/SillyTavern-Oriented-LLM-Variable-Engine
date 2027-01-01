@@ -1,4 +1,6 @@
-# SOLVE 后续开发计划（实施中）
+# SOLVE 后续开发计划
+
+> 这份文档记录早期设计。当前内核、宿主入口及升级限制见[组件与升级说明](kernel-components.md)。
 
 更新日期：2026-10-28。原始基线：后端 0.5.0；工作区为 0.9.0-dev.8（未发布）、235 项自动检查；最近公开版为 0.8.4-preview.2（129 项），楼层存储继续为格式 3（变量引擎与调试面板，AGPL-3.0-only 授权）。本轮共用内容绑定的历史认证、复用同楼父状态并减少归档复制，保持 JSON Patch 单一变更格式；完整流水线测量见performance.md。
 
@@ -15,7 +17,7 @@
 | 核心执行 | 十个原算子、`$group`、实体引用、模块、双格式投影已实现 | `src/engine.ts`、`src/entities.ts`、`src/schema.ts`、`src/projection.ts`；自动测试通过 |
 | 历史与保存 | 已实现按回复版本保存、失败草稿、恢复和重放 | `src/history.ts`、`src/runtime.ts`；已有真实服务端保存/回读记录 |
 | 酒馆接入 | 三种分发入口与双模型模式已实现 | `src/extension.ts`、`src/dynamic.ts`、`src/host/`；三载体真实回复、保存、恢复已验收，其余事件边界见验证记录 |
-| 作者入口 | 保留 JS/TS 定义，新增统一收集、世界书条目和多文件组合；有三类示例 | `src/authoring.ts`、`src/world-info.ts`、`examples/`；使用见 `docs/authoring.md` |
+| 作者入口 | 保留 JS/TS 定义，新增统一收集、世界书条目和多文件组合 | `src/authoring.ts`、`src/world-info.ts`；使用见 `docs/authoring.md` |
 | 自动加载 | 已有定义注册、明确角色绑定、自动会话切换和过期绑定检查 | `src/host/sessions.ts`、`src/extension.ts`；作者脚本需在页面加载时注册 |
 | 浏览器缓存 | 默认启用，可关闭；已接入恢复/草稿，并有条数、字节和每会话限额 | `src/cache.ts`；真实 IndexedDB 命中、淘汰和草稿保留已验收，配额错误仍为注入验证 |
 | 调试面板 | React + Radix 五个工作区、浅色/深色、电脑/手机已实现 | `src/debug/`、`docs/frontend-design.md`；已在真实酒馆验证路径读取、手机预演与正式保存 |

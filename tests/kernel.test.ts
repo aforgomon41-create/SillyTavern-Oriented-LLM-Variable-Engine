@@ -33,8 +33,6 @@ const KAMI_OPTIONS = {
   waitBeforeRequest: false,
   toastWarnings: false,
   enableGate: false,
-  enableStatusBar: false,
-  enableLauncher: false,
   cache: false as const,
 };
 
@@ -566,7 +564,7 @@ test('4. 双顺序启动竞态与 upgradeToFull', async () => {
   let hookCalls = 0;
   kernelB[KERNEL_FULL_HOOK] = () => { hookCalls++; };
 
-  const fullB = installRuntime({ scope: envB.scope, native: true, debugger: { url: 'about:blank' } });
+  const fullB = installRuntime({ scope: envB.scope, native: true });
   // Repeating installRuntime must not tear down 'kami' or duplicate listeners
   const fullBAgain = installRuntime({ scope: envB.scope, native: true });
   assert.equal(fullBAgain, fullB);
@@ -740,11 +738,11 @@ test('5. ABI 握手与跨主版本 / 冲突校验', () => {
     (err: any) => err?.code === 'BLOCK_TAG_CONFLICT',
   );
   assert.throws(
-    () => kernel.openNamespace('alpha', { enableStatusBar: true, cache: false }),
+    () => kernel.openNamespace('alpha', { enableGate: true, cache: false }),
     (err: any) => err?.code === 'NAMESPACE_OPTION_CONFLICT',
   );
   assert.throws(
-    () => kernel.openNamespace('alpha', { enableLauncher: true, cache: false }),
+    () => kernel.openNamespace('alpha', { storageVersion: 4, cache: false }),
     (err: any) => err?.code === 'NAMESPACE_OPTION_CONFLICT',
   );
   void a.dispose();
@@ -838,8 +836,6 @@ test('6. scope: all-chats 与无头零干扰验证', async () => {
     waitBeforeRequest: false,
     toastWarnings: false,
     enableGate: false,
-    enableStatusBar: false,
-    enableLauncher: false,
     cache: false,
   });
   await customLease.sessions.register(makeSolveDef('custom-def'), { attach: { cache: false } });

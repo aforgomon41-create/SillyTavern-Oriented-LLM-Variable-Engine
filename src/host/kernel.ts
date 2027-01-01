@@ -18,7 +18,6 @@ export const KERNEL_FULL_HOOK = Symbol.for('solve.kernel.fullHook');
 export const KERNEL_RELEASE_FULL = Symbol.for('solve.kernel.releaseFull');
 export const KERNEL_FULL_STATE = Symbol.for('solve.kernel.fullState');
 
-export interface DebugTarget { url?: string; html?: string }
 
 export interface KernelManifest {
   abiVersion: 1;
@@ -46,18 +45,12 @@ export interface NamespaceOptions {
   toastWarnings?: boolean;
   /** 是否启用「选择数据结构」gate 与 `${storageKey}_off`；仅 'solve' 默认 true。 */
   enableGate?: boolean;
-  /** 是否挂载状态栏 UI；无头命名空间必须为 false。 */
-  enableStatusBar?: boolean;
-  /** 是否允许安装调试台悬浮启动按钮；无头命名空间必须为 false。 */
-  enableLauncher?: boolean;
   /** 自定义存储槽位键名；默认等于 namespace（'solve' 固定为 'solve'）。 */
   storageKey?: string;
   /** 仅所有设备都支持格式 4 时显式指定，默认 3。 */
   storageVersion?: 3 | 4;
   /** 载体标识，供诊断与卸载计数使用。 */
   kind?: 'native' | 'dynamic' | 'embedded' | 'external';
-  /** 可选调试器目标（仅 Layer 1A / 显式带调试台的载体传入）。 */
-  debugger?: DebugTarget;
   /** 显式传入的缓存实例或禁用缓存。 */
   cache?: IndexedDbCache | false;
 }
@@ -83,7 +76,7 @@ export interface SolveKernelV1 {
   /** 打开或复用一个命名空间并返回独立租约。同一命名空间重复打开须校验关键选项冲突。 */
   openNamespace(namespace: string, options?: NamespaceOptions): NamespaceLease;
   submitTogether(changes: Record<string, { operations: engine.Batch; expectedHead: string }>, actionId: string): Promise<Record<string, engine.Commit>>;
-  /** 列出当前活跃命名空间摘要，供诊断与二期调试台切换使用。 */
+  /** 列出当前活跃命名空间摘要，供诊断和查询使用。 */
   listNamespaces(): Array<{
     namespace: string;
     storageKey: string;
@@ -96,7 +89,7 @@ export interface SolveKernelV1 {
     chatId?: string;
   }>;
   /** 当远程 Kernel 先加载、完整 SOLVE 后启动时，原地热接管挂载 Layer 1A，保留全部已有外部命名空间。 */
-  upgradeToFull(options: { debugger?: DebugTarget; native?: boolean }): SolveKernelV1;
+  upgradeToFull(options: { native?: boolean }): SolveKernelV1;
   /** 诊断信息。 */
   distribution(): {
     native: boolean;
@@ -105,9 +98,9 @@ export interface SolveKernelV1 {
     version: string;
     namespaces: string[];
   };
-  [KERNEL_FULL_HOOK]?: (options: { debugger?: DebugTarget; native: boolean }) => void;
+  [KERNEL_FULL_HOOK]?: (options: { native: boolean }) => void;
   [KERNEL_RELEASE_FULL]?: () => void;
-  readonly [KERNEL_FULL_STATE]?: { debugger?: DebugTarget; native: boolean };
+  readonly [KERNEL_FULL_STATE]?: { native: boolean };
 }
 
 interface ManagedLease {
@@ -126,8 +119,6 @@ interface ManagedNamespace {
   waitBeforeRequest: boolean;
   toastWarnings: boolean;
   enableGate: boolean;
-  enableStatusBar: boolean;
-  enableLauncher: boolean;
   sessions: SolveSessionManager;
   unwatchSessions: () => void;
   leases: Map<string, ManagedLease>;
@@ -160,7 +151,6 @@ const GENERATE_ROUTE_RE = /^\/api\/(?:backends\/(?:chat-completions|text-complet
 function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKernelV1 {
   let isNative = Boolean(initial.native);
   let fullUpgraded = false;
-  let fullDebugger: DebugTarget | undefined;
   const namespaces = new Map<string, ManagedNamespace>();
 
   let fetchActive = false;
@@ -400,8 +390,6 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
     const waitBeforeRequest = options.waitBeforeRequest ?? isSolve;
     const toastWarnings = options.toastWarnings ?? isSolve;
     const enableGate = options.enableGate ?? isSolve;
-    const enableStatusBar = options.enableStatusBar ?? false;
-    const enableLauncher = options.enableLauncher ?? false;
     if (blockTags !== false) validateBlockTags(blockTags);
     if (!isSolve && macroPrefix === 'solve') {
       fail('MACRO_PREFIX_CONFLICT', `非 'solve' 命名空间禁止占用 'solve' 宏前缀`);
@@ -447,12 +435,6 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
       if (options.enableGate !== undefined && options.enableGate !== managed.enableGate) {
         fail('NAMESPACE_OPTION_CONFLICT', `命名空间 '${namespace}' 的 enableGate 配置冲突`);
       }
-      if (options.enableStatusBar !== undefined && options.enableStatusBar !== managed.enableStatusBar) {
-        fail('NAMESPACE_OPTION_CONFLICT', `命名空间 '${namespace}' 的 enableStatusBar 配置冲突`);
-      }
-      if (options.enableLauncher !== undefined && options.enableLauncher !== managed.enableLauncher) {
-        fail('NAMESPACE_OPTION_CONFLICT', `命名空间 '${namespace}' 的 enableLauncher 配置冲突`);
-      }
     } else {
       const fetcher: typeof fetch = (input, init) => {
         const fn = scope.fetch ?? globalThis.fetch;
@@ -494,8 +476,6 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
         waitBeforeRequest,
         toastWarnings,
         enableGate,
-        enableStatusBar,
-        enableLauncher,
         sessions,
         unwatchSessions,
         leases: new Map(),
@@ -596,14 +576,12 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
     listNamespaces,
     upgradeToFull(options) {
       const nextNative = isNative || Boolean(options.native);
-      const nextDebugger = options.debugger ?? fullDebugger;
-      const changed = !fullUpgraded || nextNative !== isNative || nextDebugger !== fullDebugger;
+      const changed = !fullUpgraded || nextNative !== isNative;
       isNative = nextNative;
-      fullDebugger = nextDebugger;
       fullUpgraded = true;
       ensureFetch();
       ensureInterceptor();
-      if (changed) kernel[KERNEL_FULL_HOOK]?.({ debugger: fullDebugger, native: isNative });
+      if (changed) kernel[KERNEL_FULL_HOOK]?.({ native: isNative });
       return kernel;
     },
     [KERNEL_RELEASE_FULL]() {
@@ -612,7 +590,7 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
       maybeCleanupGlobals();
     },
     get [KERNEL_FULL_STATE]() {
-      return { debugger: fullDebugger, native: isNative };
+      return { native: isNative };
     },
     distribution() {
       return {
