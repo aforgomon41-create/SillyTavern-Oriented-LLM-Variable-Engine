@@ -52,6 +52,8 @@ export interface NamespaceOptions {
   enableLauncher?: boolean;
   /** 自定义存储槽位键名；默认等于 namespace（'solve' 固定为 'solve'）。 */
   storageKey?: string;
+  /** 仅所有设备都支持格式 4 时显式指定，默认 3。 */
+  storageVersion?: 3 | 4;
   /** 载体标识，供诊断与卸载计数使用。 */
   kind?: 'native' | 'dynamic' | 'embedded' | 'external';
   /** 可选调试器目标（仅 Layer 1A / 显式带调试台的载体传入）。 */
@@ -120,6 +122,7 @@ interface ManagedNamespace {
   scope: 'bound-characters' | 'all-chats';
   macroPrefix: string | false;
   blockTags: NamespaceBlockTags | false;
+  storageVersion: 3 | 4;
   waitBeforeRequest: boolean;
   toastWarnings: boolean;
   enableGate: boolean;
@@ -388,6 +391,8 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
       fail('NAMESPACE_STORAGE_CONFLICT', `'solve' 命名空间的 storageKey 必须固定为 'solve'`);
     }
     const storageKey = options.storageKey ?? namespace;
+    const storageVersion = options.storageVersion ?? 3;
+    if (![3, 4].includes(storageVersion)) fail('STORAGE_VERSION', '写入格式只支持 3 或 4');
     if (!NAMESPACE_PATTERN.test(storageKey)) fail('INVALID_NAMESPACE', `存储键名无效：${storageKey}`);
     const resolvedScope: 'bound-characters' | 'all-chats' = options.scope ?? 'bound-characters';
     const macroPrefix: string | false = options.macroPrefix === undefined ? (isSolve ? 'solve' : false) : options.macroPrefix;
@@ -420,6 +425,7 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
 
     let managed = namespaces.get(namespace);
     if (managed) {
+      if (options.storageVersion !== undefined && storageVersion !== managed.storageVersion) fail('NAMESPACE_OPTION_CONFLICT', '同一命名空间的写入格式不同');
       if (options.storageKey !== undefined && options.storageKey !== managed.storageKey) {
         fail('NAMESPACE_OPTION_CONFLICT', `命名空间 '${namespace}' 已使用 storageKey='${managed.storageKey}'`);
       }
@@ -470,6 +476,7 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
             blockTags,
             waitBeforeRequest,
             toastWarnings,
+            storageVersion,
             coordinateSwipe: true,
             coordinateSwipeDeletion: true,
             ...(options.cache !== undefined ? { cache: options.cache } : {}),
@@ -479,6 +486,7 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
       const unwatchSessions = sessions.subscribe(() => { ensureSwipeCoordinator(); });
       managed = {
         namespace,
+        storageVersion,
         storageKey,
         scope: resolvedScope,
         macroPrefix,

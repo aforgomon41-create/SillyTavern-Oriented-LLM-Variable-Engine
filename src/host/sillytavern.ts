@@ -11,11 +11,12 @@ import { engineRequest } from './fetch-origin.js';
 import { DEFAULT_BLOCK_TAGS, operationsMatchCommit, type NamespaceBlockTags } from '../parser.js';
 import { assertDefinitionSnapshotUnchanged } from '../definition-snapshot.js';
 import { describeError } from '../diagnostics.js';
-import type { CompactStorage } from './storage.js';
+import type { ReadableStorage } from './storage.js';
 
 export const kernelWriteLockKey = (fileName: string): string => `solve-kernel:${fileName}`;
 
 export interface AdapterOptions {
+  storageVersion?: 3 | 4;
   storageKey?: string;
   blockTags?: NamespaceBlockTags | false;
 }
@@ -101,10 +102,10 @@ export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[
 
 export function archiveFromChat(header: Record<string, any>, messages: HostMessage[], storageKey = 'solve'): Archive | undefined {
   if (!header[storageKey]) return undefined;
-  const { storage, ...base } = clone(header[storageKey]) as HeaderArchive & { storage?: CompactStorage };
-  if (base.version !== '0.5' || !base.sessionId || !base.geneses || (!base.heads && storage?.version !== 3)) fail('ARCHIVE_INVALID', `聊天中的 ${storageKey} 元数据无效`);
-  if (storage && ![2, 3].includes(storage.version)) fail('STORAGE_VERSION', '不支持此楼层存储版本，请更新SOLVE');
-  if (storage?.version === 3) {
+  const { storage, ...base } = clone(header[storageKey]) as HeaderArchive & { storage?: ReadableStorage };
+  if (base.version !== '0.5' || !base.sessionId || !base.geneses || (!base.heads && storage?.version !== 3 && storage?.version !== 4)) fail('ARCHIVE_INVALID', `聊天中的 ${storageKey} 元数据无效`);
+  if (storage && ![2, 3, 4].includes(storage.version)) fail('STORAGE_VERSION', '不支持此楼层存储版本，请更新SOLVE');
+  if (storage?.version === 3 || storage?.version === 4) {
     // Expansion replaces pointers on extra only. readFloor already detaches the returned data.
     messages = messages.map(m => ({ ...m, extra: { ...m.extra },
       swipe_info: m.swipe_info?.map(info => ({ ...info, extra: { ...info?.extra } })) }));
@@ -119,7 +120,7 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
       const saved: SwipeArchive | undefined = extra?.[storageKey];
       if (!saved) continue;
       if (saved.messageId && saved.swipeId) owners.add(headKey({ messageId: saved.messageId, swipeId: saved.swipeId }));
-      if (storage?.version === 3 && saved.headId && saved.messageId && saved.swipeId)
+      if ((storage?.version === 3 || storage?.version === 4) && saved.headId && saved.messageId && saved.swipeId)
         base.heads[headKey({ messageId: saved.messageId, swipeId: saved.swipeId })] = saved.headId;
       for (const [commitId, commit] of Object.entries(saved.commits ?? {})) {
         if (archive.commits[commitId] && canonical(archive.commits[commitId]) !== canonical(commit)) fail('COMMIT_COLLISION', '同一提交ID存在不同内容');
@@ -137,7 +138,7 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
           if (index !== selected) continue;
           fail('STORAGE_MISSING', '楼层正式记录缺少或已丢失，无法从读取副本恢复');
         }
-        if ((floor.version === 3 ? readToken(floor.commit?.id) : floor.commit?.id) !== saved.headId || !saved.messageId || !saved.swipeId) {
+        if ((floor.version === 3 || floor.version === 4 ? readToken(floor.commit?.id) : floor.commit?.id) !== saved.headId || !saved.messageId || !saved.swipeId) {
           if (index !== selected) continue;
           fail('STORAGE_HEAD_MISMATCH', '楼层正式记录与回复指针不一致');
         }
@@ -183,15 +184,18 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     this.baseline = value;
     this.nativeBaseline = value;
   }
+  readonly storageVersion: 3 | 4;
   constructor(private context: () => HostContext, private fetcher: typeof fetch = fetch,
     private lock: <T>(name: string, fn: () => Promise<T>) => Promise<T> = async (_name, fn) => fn(), readonly performance = new PerformanceTrace(),
     private history = new VerifiedHistory({}, performance), adapterOptions: AdapterOptions = {}) {
+    this.storageVersion = adapterOptions.storageVersion ?? 3;
+    if (![3, 4].includes(this.storageVersion)) fail('STORAGE_VERSION', '写入格式只支持 3 或 4');
     this.storageKey = adapterOptions.storageKey ?? 'solve';
     this.blockTags = adapterOptions.blockTags === undefined ? DEFAULT_BLOCK_TAGS : adapterOptions.blockTags;
   }
   private ctx(): HostContext {
     const ctx = this.context();
-    if (ctx.chatMetadata[this.storageKey]?.storage?.version === 3) expandPointers(ctx.chat, this.storageKey);
+    if ([3, 4].includes(ctx.chatMetadata[this.storageKey]?.storage?.version)) expandPointers(ctx.chat, this.storageKey);
     if (ctx.groupId != null) fail('GROUP_CHAT_UNSUPPORTED', 'SOLVE首版只支持单角色聊天');
     if (!ctx.chatId || ctx.characterId === undefined || !(ctx.characters as Record<string, any>)[String(ctx.characterId)]) fail('NO_CHAT', '请先打开单角色聊天');
     return ctx;
@@ -276,8 +280,18 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (!Array.isArray(data) || !data.length) return undefined;
     return data as ChatFile;
   }
-  async load(): Promise<Archive | undefined> {
+  /** Current-format chats are already available in the host. Keep the disk
+   * conflict check on writes, and fall back to disk for missing/legacy data. */
+  async loadForStart(): Promise<Archive | undefined> {
+    if (![3, 4].includes(this.ctx().chatMetadata[this.storageKey]?.storage?.version)) return this.load();
+    const archive = this.loadMemory();
+    if (!archive) return this.load();
+    this.resetBaseline(await hash(archive));
+    return archive;
+  }
+  async load(inspect?: (metadata: HostContext['chatMetadata']) => void): Promise<Archive | undefined> {
     const file = await this.readFile();
+    if (file) inspect?.(file[0].chat_metadata ?? {});
     const archive = file ? archiveFromChat(file[0].chat_metadata ?? {}, file.slice(1) as HostMessage[], this.storageKey) : undefined;
     this.baseline = archive ? await hash(archive) : null;
     if (this.nativeBaseline === undefined) this.nativeBaseline = this.baseline;
@@ -409,7 +423,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (archive.heads[headKey(binding)] !== activeHead) fail('STATE_NOT_ALIGNED', '页面选中的修订已过期，请在酒馆重新加载聊天后继续，拒绝用旧正文覆盖已保存操作');
     const key = this.storageKey;
     const ctx = this.ctx(), messages = staged ? staged.slice(1) as HostMessage[] : clone(ctx.chat), metadata = staged ? staged[0].chat_metadata : clone(ctx.chatMetadata);
-    const siblingV3Keys = Object.keys(metadata).filter(k => k !== key && metadata[k]?.storage?.version === 3);
+    const siblingV3Keys = Object.keys(metadata).filter(k => k !== key && [3, 4].includes(metadata[k]?.storage?.version));
     if (siblingV3Keys.length) {
       for (const message of messages) {
         if (message.is_user || message.is_system || !message.extra) continue;
@@ -464,8 +478,8 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         }
       }
     }
-    // The v3 writer assigns all revisions and carries orphan ancestors once.
-    metadata[key].storage = writeMessageVariableViews(messages, archive, key);
+    // The floor writer assigns all revisions and carries orphan ancestors once.
+    metadata[key].storage = writeMessageVariableViews(messages, archive, key, this.storageVersion);
     metadata.variables = { ...metadata.variables, [key]: activeVariableView(archive.commits[activeHead]!, state) };
     compactPointers(messages, key);
     // Reject a draft that cannot carry every referenced commit into the actual file.
@@ -624,8 +638,9 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         const result = await measure(this.performance, 'adapter.write', () => this.post('/api/chats/save', { ...this.address(), chat, force: false }));
         if (result?.ok !== true) fail('HOST_SAVE_FAILED', '酒馆没有确认保存');
       }
-      let readback: ChatFile | undefined;
-      try { readback = await measure(this.performance, 'adapter.readback', () => this.readFile()); }
+      // No write: the pre-read is already the confirmed copy.
+      let readback: ChatFile | undefined = viewsMatch ? remote : undefined;
+      if (!viewsMatch) try { readback = await measure(this.performance, 'adapter.readback', () => this.readFile()); }
       catch (err) {
         // Post-write transient readback failure should not block a confirmed { ok: true } save.
         this.onNotice?.('SAVE_READBACK_SKIPPED', `保存已确认，但回读校验遇到临时网络错误：${err instanceof Error ? err.message : String(err)}`);

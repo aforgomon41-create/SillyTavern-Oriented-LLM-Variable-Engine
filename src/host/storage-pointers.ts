@@ -41,7 +41,7 @@ export function rebindSwipeDeletionNamespace(
     if (!floor) fail('STORAGE_MISSING', '删除后缺少存活回复的正式变量');
     slots[index]![storageKey] = floor;
     const meta = { messageId: commit.binding.messageId, swipeId: commit.binding.swipeId, nativeIndex: index, headId: commit.id };
-    if (floor.version === 3) {
+    if (floor.version === 3 || floor.version === 4) {
       const compact = { ref: storeToken(commit.id), ...(index ? { index } : {}), ...(saved.commits ? { commits: saved.commits } : {}) };
       for (const [k, v] of Object.entries(meta)) {
         Object.defineProperty(compact, k, { value: v, writable: true, configurable: true, enumerable: false });
@@ -87,13 +87,13 @@ export function expandPointers(messages: HostMessage[], storageKey = 'solve'): v
       const declaredIndex = saved.index ?? 0;
       let resolvedIndex = declaredIndex;
       let floor = message.variables?.[resolvedIndex]?.[storageKey];
-      if (!Number.isInteger(resolvedIndex) || resolvedIndex < 0 || floor?.version !== 3 || readToken(floor.commit?.id) !== refId) {
+      if (!Number.isInteger(resolvedIndex) || resolvedIndex < 0 || ![3, 4].includes(floor?.version) || readToken(floor.commit?.id) !== refId) {
         const slotFloor = message.variables?.[slotIndex]?.[storageKey];
-        if (slotFloor?.version === 3 && readToken(slotFloor.commit?.id) === refId) {
+        if ([3, 4].includes(slotFloor?.version) && readToken(slotFloor.commit?.id) === refId) {
           resolvedIndex = slotIndex;
           floor = slotFloor;
         } else {
-          const found = (message.variables ?? []).findIndex((v: any) => v?.[storageKey]?.version === 3 && readToken(v[storageKey].commit?.id) === refId);
+          const found = (message.variables ?? []).findIndex((v: any) => [3, 4].includes(v?.[storageKey]?.version) && readToken(v[storageKey].commit?.id) === refId);
           if (found >= 0) {
             resolvedIndex = found;
             floor = message.variables![found]![storageKey];
@@ -127,7 +127,7 @@ export function compactPointers(messages: HostMessage[], storageKey = 'solve'): 
       const saved = extra?.[storageKey];
       if (!saved?.headId) continue;
       const index = saved.nativeIndex, floor = message.variables?.[index]?.[storageKey];
-      if (floor?.version !== 3 || readToken(floor.commit.id) !== saved.headId) fail('STORAGE_HEAD_MISMATCH', '无法保存回复指针');
+      if (![3, 4].includes(floor?.version) || readToken(floor.commit.id) !== saved.headId) fail('STORAGE_HEAD_MISMATCH', '无法保存回复指针');
       const binding = floorBinding(floor);
       if (binding.messageId !== saved.messageId || binding.swipeId !== saved.swipeId) fail('STORAGE_HEAD_MISMATCH', '无法保存消息绑定');
       extra![storageKey] = { ref: storeToken(saved.headId), ...(index ? { index } : {}) };

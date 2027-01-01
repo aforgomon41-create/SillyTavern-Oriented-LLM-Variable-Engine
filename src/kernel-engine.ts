@@ -4,6 +4,7 @@ export { compile } from './schema.js';
 export { SolveCore, OPERATORS } from './engine.js';
 export { EntityGraph } from './entities.js';
 export * from './history.js';
+export type { HistoryQueryOptions, FieldHistoryEntry, EntityHistoryEntry } from './history-index.js';
 export { SolveRuntime } from './runtime.js';
 export { IndexedDbCache } from './cache.js';
 export type { CacheLimits, CacheStats } from './cache.js';

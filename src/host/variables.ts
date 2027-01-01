@@ -1,9 +1,9 @@
 import { clone } from '../json.js';
 import type { Archive, Commit, LogicalState } from '../types.js';
 import type { HostMessage, SwipeArchive } from './sillytavern.js';
-import { compactStorage, createFloorWriter } from './storage.js';
+import { compactStorage, compactStorageV4, createFloorWriter, createFloorWriterV4 } from './storage.js';
 import { commitsByOwner, headKey } from '../history.js';
-import type { CompactStorage } from './storage.js';
+import type { ReadableStorage } from './storage.js';
 
 /** Tavern Helper reads message.variables[swipe_id] and chat_metadata.variables. */
 export function messageVariableView(record: Commit) {
@@ -27,9 +27,9 @@ function variableSlots(message: HostMessage): Record<string, any>[] {
 }
 
 /** Store each revision once, in the corresponding standard message variable slot. */
-export function writeMessageVariableViews(messages: HostMessage[], archive: Archive, storageKey = 'solve'): CompactStorage {
-  const storage = compactStorage(Object.values(archive.commits));
-  const grouped = commitsByOwner(archive), writeFloor = createFloorWriter(storage);
+export function writeMessageVariableViews(messages: HostMessage[], archive: Archive, storageKey = 'solve', version: 3 | 4 = 3): ReadableStorage {
+  const storage = (version === 4 ? compactStorageV4 : compactStorage)(Object.values(archive.commits));
+  const grouped = commitsByOwner(archive), writeFloor = storage.version === 4 ? createFloorWriterV4(storage) : createFloorWriter(storage);
   const owners = new Set(messages.flatMap(message => [message.extra?.[storageKey],
     ...(message.swipe_info ?? []).map(info => info.extra?.[storageKey])]).filter(Boolean).map(saved => headKey(saved)));
   const orphans = Object.values(archive.commits).filter(record => !owners.has(headKey(record.binding)));

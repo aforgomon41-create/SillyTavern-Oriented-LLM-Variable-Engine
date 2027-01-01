@@ -319,7 +319,7 @@ export class SolveSessionManager {
     const ctx = this.context(), chatId = ctx.chatId, key = this.storageKey;
     const adapter = new SillyTavern119Adapter(() => {
       const current = this.context(); if (current.chatId !== chatId) fail('STALE_BINDING', '读取期间聊天已切换'); return current;
-    }, this.fetcher, undefined, undefined, undefined, { storageKey: key, blockTags: this.controllerDefaults.blockTags });
+    }, this.fetcher, undefined, undefined, undefined, { storageKey: key, blockTags: this.controllerDefaults.blockTags, storageVersion: this.controllerDefaults.storageVersion });
     await adapter.verifyVersion(); const archive = await adapter.load();
     if (this.context().chatId !== chatId) fail('STALE_BINDING', '读取期间聊天已切换');
     if (!archive) fail('ARCHIVE_INVALID', `当前聊天没有 ${key} 归档`);

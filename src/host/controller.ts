@@ -1,3 +1,5 @@
+import type { HistoryQueryOptions } from '../history-index.js';
+import { prepareEdits } from './prepare-edits.js';
 import { compile } from '../schema.js';
 import { SolveCore } from '../engine.js';
 import { createArchive, headKey, restore, replay, type ReplayOptions } from '../history.js';
@@ -42,6 +44,8 @@ export interface AttachOptions {
   onError?: (error: unknown) => void;
   namespace?: string;
   storageKey?: string;
+  /** Format 4 needs a compatible reader on every device. */
+  storageVersion?: 3 | 4;
   macroPrefix?: string | false;
   blockTags?: NamespaceBlockTags | false;
   waitBeforeRequest?: boolean;
@@ -140,7 +144,7 @@ export class SillyTavernController {
     this.blockTags = options.blockTags === undefined ? (this.namespace === 'solve' ? DEFAULT_BLOCK_TAGS : false) : options.blockTags;
     this.waitBeforeRequest = options.waitBeforeRequest ?? (this.namespace === 'solve');
     this.toastWarnings = options.toastWarnings ?? (this.namespace === 'solve');
-    this.adapter = new SillyTavern119Adapter(context, fetcher, browserWriteLock, this.performance, this.history, { storageKey: this.storageKey, blockTags: this.blockTags });
+    this.adapter = new SillyTavern119Adapter(context, fetcher, browserWriteLock, this.performance, this.history, { storageKey: this.storageKey, blockTags: this.blockTags, storageVersion: options.storageVersion });
     this.adapter.onNotice = (code, message) => this.record(code, message, 'warning');
     this.adapter.onDegraded = (_code, message) => { if (!this.disposed) this.markDirty(message); };
     if (options.cache) this.cache = options.cache;
@@ -162,15 +166,32 @@ export class SillyTavernController {
     this.updateVariableSnapshot();
     for (const listener of this.listeners) { try { listener(); } catch { /* A debug view cannot break a commit. */ } }
   }
+  private snapshot?: { runtime: SolveRuntime; head: string; view: ReturnType<typeof activeVariableView> };
+  private async hasCurrentProjection(meta = this.context().chatMetadata): Promise<boolean> {
+    const view = meta.variables?.[this.storageKey];
+    if (!this.ready || meta.tainted !== true || ![3, 4].includes(meta[this.storageKey]?.storage?.version) ||
+        !view?.ready || view.headId !== this.runtime.headId || !view.data || !view.engineState ||
+        view.stateHash !== this.runtime.getCommit()?.stateHash) return false;
+    try { return await hash({ data: view.data, engineState: view.engineState }) === view.stateHash; }
+    catch { return false; }
+  }
   private updateVariableSnapshot(): void {
     if (!this.runtime) return;
     try {
       const ctx = this.context(); if (ctx.chatId !== this.chatId) return;
-      const status = this.getStatus(), commit = this.runtime.getCommit();
+      const status = this.getStatus(), prev = this.snapshot;
+      const unchanged = prev && prev.runtime === this.runtime && prev.head === this.runtime.headId &&
+        ctx.chatMetadata.variables?.[this.storageKey] === prev.view;
+      const commit = unchanged ? prev.view : this.runtime.getCommit();
       if (!commit) return;
       const ready = status.ready && !status.pendingCount && !this.disposed;
       const reason = status.pendingCount ? '有待保存操作，显示已确认的历史状态' : status.reason;
-      const view = activeVariableView(commit, this.runtime.getState(), ready, reason);
+      if (unchanged && prev.view.ready === ready && (prev.view.reason ?? '') === reason) return;
+      // getState already returns an isolated copy. Busy/log notifications must
+      // not clone this entire tree a second time or expose the core's state.
+      const { data, engineState } = unchanged ? prev.view : this.runtime.getState();
+      const view = { headId: this.runtime.headId, stateHash: commit.stateHash, ready, ...(reason ? { reason } : {}), data, engineState };
+      this.snapshot = { runtime: this.runtime, head: this.runtime.headId, view };
       ctx.chatMetadata.variables = { ...ctx.chatMetadata.variables, [this.storageKey]: view };
     } catch { /* Stale/disposed contexts must not touch the next chat. */ }
   }
@@ -289,7 +310,13 @@ export class SillyTavernController {
     const e = describeError(error); this.record(e.code, e.message, 'error');
     try { this.options.onError?.(error); } catch { /* observer only */ }
   }
-  private restoreState: typeof restore = (archive, commitId) => this.cache ? this.cache.restore(archive, commitId, this.history) : VerifiedHistory.recover(this.history, archive, commitId);
+  private restoreState: typeof restore = (archive, commitId) => {
+    if (!this.cache) return VerifiedHistory.recover(this.history, archive, commitId);
+    const view = this.context().chatMetadata.variables?.[this.storageKey];
+    const candidate = view?.ready && view.headId === commitId && view.stateHash === archive.commits[commitId]?.stateHash
+      ? { data: view.data, engineState: view.engineState } : undefined;
+    return this.cache.restore(archive, commitId, this.history, candidate);
+  };
   private createRuntime(archive: import('../types.js').Archive, head: string): SolveRuntime {
     const key = this.storageKey;
     return new SolveRuntime(this.core, archive, head, this.adapter, this.restoreState, {
@@ -312,7 +339,7 @@ export class SillyTavernController {
     this.assertBound(); this.hostVersion = await this.adapter.verifyVersion(); this.assertBound();
     const ctx = this.context();
     const index = ctx.chat.findIndex(m => !m.is_user && !m.is_system);
-    let archive = await this.adapter.load();
+    let archive = await this.adapter.loadForStart();
     this.assertBound();
     let head: string;
     let waitingGreeting = false;
@@ -384,7 +411,10 @@ export class SillyTavernController {
       if (this.findParent(this.context().chat.length) !== this.runtime.headId) fail('STATE_NOT_ALIGNED', '模型输入尚未对齐当前选中的历史');
       return { definition: this.core.definition, state: this.runtime.getState(), feedback: this.runtime.getCommit()?.feedback ?? [] };
     }, () => this.mode() === 'out-of-band', { prefix: this.macroPrefix, blockTags: this.blockTags === false ? undefined : this.blockTags }));
-    if (!waitingGreeting) await this.syncVariableViews();
+    if (!waitingGreeting) {
+      if (await this.hasCurrentProjection()) this.updateVariableSnapshot();
+      else await this.syncVariableViews();
+    }
     this.installEvents();
     // Auto-heal offline edits or branch mismatches if there are no pending drafts blocking replay.
     if (!this.readyState && !this.runtime.pendingCount && !this.pendingImportError && this.blockTags !== false) {
@@ -792,7 +822,7 @@ export class SillyTavernController {
         const head = this.findParent(this.context().chat.length, archive);
         this.runtime.invalidate(); this.runtime = this.createRuntime(archive, head); await this.runtime.ready(); this.assertBound();
         this.readyState = true; this.reason = '';
-        if (this.context().chatMetadata[key]) this.context().chatMetadata[key].storage = writeMessageVariableViews(this.context().chat, this.runtime.archive, key);
+        if (this.context().chatMetadata[key]) this.context().chatMetadata[key].storage = writeMessageVariableViews(this.context().chat, this.runtime.archive, key, this.adapter.storageVersion);
         this.record('HISTORY_TRIMMED', '已恢复删除后的剩余历史');
         if (userRetry) await this.submitUserInternal(userRetry).catch(() => undefined);
       } catch (error) { this.markDirty(describeError(error).message); throw error; }
@@ -925,7 +955,16 @@ export class SillyTavernController {
     } : undefined;
     return this.persist(() => this.runtime.submit({ actionId, kind: 'operations', source: 'model', operations, ...(authorInputs ? { authorInputs } : {}) }, binding, finalText, this.blockTags === false ? {} : { sourceText: text! }));
   }
+  private collecting?: { binding: Binding; inputs: Action[]; results: Promise<Commit[]> };
+  /** Wait for edits accepted before this call. No artificial delay for serial callers. */
+  async flush(): Promise<void> {
+    this.collecting = undefined;
+    await this.processing;
+    this.assertBound();
+    if (this.pendingImportError || this.runtime.pendingCount) fail('PENDING_SAVE', '仍有未保存的操作');
+  }
   private enqueue<T>(task: () => Promise<T>, announce = true): Promise<T> {
+    this.collecting = undefined; // Any unrelated task is an ordering barrier.
     this.queued++; if (announce) this.notify();
     const promise = this.processing.then(() => { this.assertBound(); return task(); }).catch(error => { this.report(error); throw error; });
     const settled = promise.finally(() => { this.queued--; this.notify(); });
@@ -1061,16 +1100,38 @@ export class SillyTavernController {
       throw lastError;
     } finally { this.toastOperator('clear'); this.notify(); }
   }
+  // The durable save has finished. Only keep the latest request to warm the
+  // local snapshot. Delay both potentially large clones until it actually runs.
+  private cacheTimer?: ReturnType<typeof setTimeout>;
+  private cacheJob: Promise<void> = Promise.resolve();
+  private scheduleSnapshot(): void {
+    if (!this.cache || this.disposed) return;
+    clearTimeout(this.cacheTimer);
+    this.cacheTimer = setTimeout(() => { void this.flushCache(); }, 80);
+  }
+  async flushCache(): Promise<void> {
+    if (this.cacheTimer !== undefined) {
+      clearTimeout(this.cacheTimer); this.cacheTimer = undefined;
+      const runtime = this.runtime, head = runtime.headId;
+      this.cacheJob = this.cacheJob.then(async () => {
+        if (this.disposed || runtime !== this.runtime || runtime.headId !== head) return;
+        await this.useCache(cache => measure(this.performance, 'controller.cache', () =>
+          cache.put(runtime.archive, head, runtime.getState(), this.history)));
+      });
+    }
+    await this.cacheJob;
+  }
   private async persist<T>(task: () => Promise<T>, align = true): Promise<T> {
+    const hadDraft = this.runtime.pendingCount > 0;
     try {
       if (this.nativeHistoryChanged) { await this.adapter.reconcileNativeSave(this.runtime.archive); this.nativeHistoryChanged = false; }
       const result = await measure(this.performance, 'controller.mutation', task);
-      await measure(this.performance, 'controller.cache', () => this.useCache(cache => cache.put(this.runtime.archive, this.runtime.headId, this.runtime.getState(), this.history)));
+      this.scheduleSnapshot();
       this.record('ARCHIVED', '状态已保存并通过回读核验');
       if (align) this.checkAlignment();
       return result;
     } finally {
-      await this.useCache(cache => cache.savePendingForChat(this.runtime.sessionId, this.chatId, this.runtime.exportPending()));
+      if (hadDraft || this.runtime.pendingCount) await this.useCache(cache => cache.savePendingForChat(this.runtime.sessionId, this.chatId, this.runtime.exportPending()));
     }
   }
   /** Acquire controller queues in a stable order, then append all player actions to the same reply. */
@@ -1130,7 +1191,7 @@ export class SillyTavernController {
   }
   async submit(operations: Batch, options: { actionId?: string; index?: number; authorInputs?: Json; expectedHead?: string } = {}): Promise<Commit> {
     return this.submitUser({ actionId: options.actionId ?? id('action'), kind: 'operations', source: 'user', operations,
-      ...(options.authorInputs !== undefined ? { authorInputs: options.authorInputs } : {}) }, options.index, options.expectedHead);
+      ...(options.authorInputs !== undefined ? { authorInputs: options.authorInputs } : {}) }, options.index, options.expectedHead, options.actionId === undefined);
   }
   async setModule(module: string, enabled: boolean, options: { actionId?: string; index?: number } = {}): Promise<Commit> {
     return this.submitUser({ actionId: options.actionId ?? id('action'), kind: 'module', source: 'user', module, enabled }, options.index);
@@ -1189,18 +1250,54 @@ export class SillyTavernController {
   getDisplay() { return clone(this.core.definition.display ?? {}); }
   getMigration() { return clone(this.getState().engineState.migration); }
   private lastAssistantIndex(): number { return this.context().chat.findLastIndex(m => !m.is_user && !m.is_system); }
-  private async submitUser(action: Action, index = this.lastAssistantIndex(), expectedHead?: string): Promise<Commit> {
+  private async submitUser(action: Action, index = this.lastAssistantIndex(), expectedHead?: string, merge = false): Promise<Commit> {
     this.assertReady();
     const binding = this.adapter.binding(index), input = clone(action);
-    return this.enqueue(() => this.submitUserInternal(input, index, binding, expectedHead));
+    // Preconditions, retries, explicit idempotency keys and post-commit hooks
+    // need their own acknowledgement. Never cross a generation or swipe.
+    if (!merge || expectedHead !== undefined || this.runtime.pendingCount || this.pendingImportError ||
+        this.core.definition.facets?.some(f => f.runtimeHooks?.onStateCommitted)) {
+      return this.enqueue(() => this.submitUserInternal(input, index, binding, expectedHead));
+    }
+    assertJson(input);
+    const batch = this.collecting;
+    if (batch && batch.inputs.length < 32 && batch.binding.chatId === binding.chatId &&
+        batch.binding.generationToken === binding.generationToken && headKey(batch.binding) === headKey(binding)) {
+      const slot = batch.inputs.push(input) - 1;
+      return (await batch.results)[slot]!;
+    }
+    const inputs = [input];
+    const results = this.enqueue(async () => {
+      if (this.collecting?.inputs === inputs) this.collecting = undefined;
+      const commits: Commit[] = [];
+      const last = await this.submitUserInternal(input, index, binding, undefined,
+        inputs.length > 1 ? { inputs, commits } : undefined);
+      return commits.length ? commits : [last];
+    }, false);
+    this.collecting = { binding, inputs, results };
+    this.notify();
+    return (await results)[0]!;
   }
-  private async submitUserInternal(input: Action, index = this.lastAssistantIndex(), binding = this.adapter.binding(index), expectedHead?: string): Promise<Commit> {
+  private async submitUserInternal(input: Action, index = this.lastAssistantIndex(), binding = this.adapter.binding(index), expectedHead?: string,
+    batch?: { inputs: Action[]; commits: Commit[] }): Promise<Commit> {
     this.assertReady(); if (this.pendingImportError) fail('PENDING_CONFLICT', this.pendingImportError); this.adapter.assertCurrent(binding);
     if (this.generated && this.mode() === 'in-band') fail('GENERATION_BUSY', '模型正在根据当前变量生成回复，请等生成结束再修改');
     await this.ensureAnchoredArchive(binding, expectedHead);
     this.findParent(this.context().chat.length);
     const message = this.context().chat.find(m => m.extra?.[this.storageKey]?.messageId === binding.messageId)!;
     const head = await this.adapter.selectedHead(binding);
+    if (batch) {
+      const mutual = this.blockTags && this.blockTags.mutual || undefined;
+      if (mutual && !head) fail('NO_SWIPE_STATE', '当前回复尚未完成变量同步');
+      const target = head ?? this.findParent(index);
+      if (this.runtime.headId !== target) await this.runtime.select(target);
+      const { draft, commits } = await prepareEdits(this.runtime, this.history, binding, batch.inputs, message.mes, mutual, this.blockTags !== false);
+      this.assertBound();
+      this.adapter.assertCurrent(binding);
+      const result = await this.persist(() => this.runtime.savePrepared(draft, message.mes));
+      batch.commits.push(...commits);
+      return result;
+    }
     if (this.blockTags === false || !this.blockTags.mutual) {
       const targetHead = head ?? this.findParent(index);
       if (expectedHead !== undefined && (expectedHead !== targetHead || expectedHead !== this.runtime.headId)) fail('HEAD_CHANGED', '状态已变化或目标楼层不一致，请重新预演；当前执行位置未改变');
@@ -1352,6 +1449,44 @@ export class SillyTavernController {
   }
   getState() { this.assertReady(); return this.runtime.getState(); }
   getValue(path: string) { this.assertReady(); return this.runtime.getValue(path); }
+  getValues(paths: string[]) { this.assertReady(); return this.runtime.getValues(paths); }
+  getKeys(path: string) { this.assertReady(); return this.runtime.getKeys(path); }
+  getSize(path: string) { this.assertReady(); return this.runtime.getSize(path); }
+  getSlice(path: string, start?: number, end?: number) { this.assertReady(); return this.runtime.getSlice(path, start, end); }
+  has(path: string) { this.assertReady(); return this.runtime.has(path); }
+  getFieldHistory(path: string, options?: HistoryQueryOptions) { this.assertReady(); return this.runtime.getFieldHistory(path, options); }
+  getEntityHistory(id: string, options?: HistoryQueryOptions) { this.assertReady(); return this.runtime.getEntityHistory(id, options); }
+
+  private readVersion?: { runtime: SolveRuntime; revision: number; serial: number };
+  /** A local change token. A refresh may replace the entire runtime. */
+  getRevision(): number {
+    this.assertReady();
+    const last = this.readVersion, revision = this.runtime.getRevision();
+    if (last?.runtime === this.runtime && last.revision === revision) return last.serial;
+    this.readVersion = { runtime: this.runtime, revision, serial: (last?.serial ?? 0) + 1 };
+    return this.readVersion.serial;
+  }
+  /** Observe confirmed values only. Missing fields and entities yield undefined. */
+  subscribePath(path: string, listener: (value: Json | undefined, previous: Json | undefined) => void): () => void {
+    const read = (): Json | undefined => {
+      try { return this.getValue(path); }
+      catch (error) {
+        if (['PATH_NOT_FOUND', 'ENTITY_NOT_FOUND'].includes(describeError(error).code)) return undefined;
+        throw error;
+      }
+    };
+    let serial = this.getRevision(), previous = read();
+    return this.subscribe(() => {
+      if (!this.ready || this.getRevision() === serial) return;
+      const next = read();
+      serial = this.getRevision();
+      if (next === previous || (next && previous && typeof next === 'object' && typeof previous === 'object' &&
+          canonical(next) === canonical(previous))) return;
+      const old = previous;
+      previous = next;
+      listener(clone(next), old);
+    });
+  }
   getGuide(tag?: string): string {
     this.assertReady();
     if (this.findParent(this.context().chat.length) !== this.runtime.headId) fail('STATE_NOT_ALIGNED', '模型输入尚未对齐当前选中的历史');
@@ -1602,7 +1737,8 @@ export class SillyTavernController {
   refresh(): Promise<void> {
     return this.enqueue(async () => {
       if (this.runtime.pendingCount) fail('PENDING_SAVE', '请先重试或放弃待保存操作');
-      const archive = this.nativeHistoryChanged ? this.adapter.loadMemory() : await this.adapter.load(); this.assertBound();
+      let disk: Record<string, any> | undefined;
+      const archive = this.nativeHistoryChanged ? this.adapter.loadMemory() : await this.adapter.load(meta => { disk = meta; }); this.assertBound();
       if (!archive || archive.definitionHash !== this.core.definition.fingerprint) fail('DEFINITION_MISMATCH', '无法用当前定义恢复此聊天');
       if (this.blockTags !== false) {
         const tags = this.blockTags;
@@ -1618,7 +1754,12 @@ export class SillyTavernController {
       // The replacement has just checked the same shared certificates. Retire
       // the old Runtime without clearing the replacement's verification cache.
       this.runtime.invalidate(false); this.runtime = next; this.readyState = true; this.reason = '';
-      await this.syncVariableViews();
+      // Only repair missing or stale views. Check both sides: another tab can
+      // have superseded this page's selected revision on the same swipe.
+      if (disk && await this.hasCurrentProjection(disk) && await this.hasCurrentProjection() &&
+          archive.heads[headKey(archive.commits[head]!.binding)] === head &&
+          await hash(archive) === await hash(this.adapter.loadMemory())) this.updateVariableSnapshot();
+      else await this.syncVariableViews();
       this.record('RESTORE_COMPLETED', '当前选中历史已重新恢复');
     });
   }
@@ -1634,6 +1775,7 @@ export class SillyTavernController {
   async rebuildCache(): Promise<void> {
     this.assertBound(); if (!this.cache) fail('CACHE_DISABLED', '当前未启用浏览器缓存');
     const archive = this.runtime.archive, head = this.runtime.headId;
+    clearTimeout(this.cacheTimer); this.cacheTimer = undefined; await this.cacheJob; this.assertBound();
     await this.cache.clearSnapshots(); await this.cache.put(archive, head, await restore(archive, head), this.history);
     this.cacheError = undefined; this.record('CACHE_REBUILT', '已重建快照缓存，待保存草稿保留');
   }
@@ -1647,9 +1789,10 @@ export class SillyTavernController {
   dispose(): void {
     if (this.disposed) return;
     this.generationEpoch++; this.finalizingGeneration = false; this.releaseGeneration?.();
+    clearTimeout(this.cacheTimer); this.cacheTimer = undefined;
     this.disposed = true; this.readyState = false; this.reason = '控制器已释放'; this.operator?.abort(); this.adapter.invalidate(); this.runtime?.invalidate();
     this.disposers.splice(0).reverse().forEach(fn => fn()); if (this.ownsCache) this.cache?.close();
-    this.record('DISPOSED', this.reason); this.listeners.clear();
+    this.record('DISPOSED', this.reason); this.snapshot = undefined; this.readVersion = undefined; this.listeners.clear();
   }
 }
 export async function attachSillyTavern(definition: Definition, context: () => HostContext, options: AttachOptions = {}, fetcher: typeof fetch = fetch): Promise<SillyTavernController> {

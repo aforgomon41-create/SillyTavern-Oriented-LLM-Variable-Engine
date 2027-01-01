@@ -27,7 +27,7 @@ test('普通定义恢复中的重复同聊天事件合并，不互相废弃绑�
     const pending = manager.register(env.def, { characters: ['test.png'], attach: { cache: false } }); await started;
     const events = Promise.all([env.emit('chat'),env.emit('chat')]); await new Promise(resolve => setImmediate(resolve)); assert.equal(reads, 1);
     release(); await pending; await events; await manager.settled();
-    assert.equal(manager.controller!.ready, true); assert.equal(reads, 5); assert.equal(manager.journal.read().filter(row => row.code === 'SESSION_ATTACHED').length, 1);
+    assert.equal(manager.controller!.ready, true); assert.equal(reads, 3, '首次初始化只加载、写前检查和回读一次，不再重复同步'); assert.equal(manager.journal.read().filter(row => row.code === 'SESSION_ATTACHED').length, 1);
   } finally { release?.(); manager.dispose(); }
 });
 
