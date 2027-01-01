@@ -1,16 +1,69 @@
 /**
- * 随正文输出时，把 SOLVE 的提示词注入写正文的模型（设置 › 变量更新 › 提示词注入）。
+ * 随正文输出时，把 SOLVE 的提示词注入写正文的模型。
  * 每次生成前按这台设备上的设置重新计算：操作说明、数据结构、指南、变量数据（叙事视图）、上轮反馈，
  * 用酒馆的扩展提示词（setExtensionPrompt）放到所选位置。卡里已经写了对应宏的，自动模式下不重复注入。
  * 独立操作模型（out-of-band）、聊天未绑定或历史未对齐时清空注入。
  */
 import { guide, sop, toJson, toToon } from '../projection.js';
 import { schemaText } from '../schema-text.js';
-import { INJECT_DEFAULTS, INJECTS, injected, type InjectKey, type InjectPosition, type InjectPrefs } from '../ui/statusbar/inject.js';
 import type { SillyTavernController } from './controller.js';
 
 import { UPDATE_PREFS } from './operator.js';
 export { UPDATE_PREFS };
+
+export type InjectKey = 'sop' | 'schema' | 'guide' | 'data' | 'feedback';
+export type InjectPosition = 'before' | 'system' | 'after' | 'chat' | 'user' | 'end';
+export type InjectRole = 'system' | 'user' | 'assistant';
+export interface InjectItem { on: boolean; position: InjectPosition; depth: number; role: InjectRole }
+export interface InjectPrefs {
+  /** auto: inject what the card does not already have as a macro; always: inject everything that is on; off: rely on the card. */
+  mode: 'auto' | 'always' | 'off';
+  items: Record<InjectKey, InjectItem>;
+  /** Format of the variable data. */
+  format: 'toon' | 'json';
+}
+export const INJECT_DEFAULTS: InjectPrefs = {
+  mode: 'auto', format: 'toon',
+  items: {
+    sop: { on: true, position: 'after', depth: 4, role: 'system' },
+    schema: { on: true, position: 'after', depth: 4, role: 'system' },
+    guide: { on: true, position: 'after', depth: 4, role: 'system' },
+    data: { on: true, position: 'chat', depth: 2, role: 'system' },
+    feedback: { on: true, position: 'chat', depth: 0, role: 'system' },
+  },
+};
+export const INJECTS: { key: InjectKey; label: string; macro: string; text: string }[] = [
+  { key: 'sop', label: '操作说明', macro: '{{solve_SOP}}', text: '怎么写 <solve_operate>、每个算子的用法' },
+  { key: 'schema', label: '数据结构', macro: '{{solve_schema}}', text: '每个字段的键名、类型和说明，只列开启的模块' },
+  { key: 'guide', label: '指南', macro: '{{solve_guide}}', text: '跨字段的规则：通用规则、开启模块的规则、满足条件的指南' },
+  { key: 'data', label: '变量数据', macro: '{{solve_toon}} / {{solve_json}}', text: '当前变量，按「叙事」视图和投影规则输出' },
+  { key: 'feedback', label: '上轮反馈', macro: '{{solve_feedback}}', text: '上一轮被修正或失败的操作；没有时不注入' },
+];
+
+/** Whether a prompt is injected under the current settings. */
+export function injected(p: InjectPrefs, key: InjectKey, cardMacros: InjectKey[] = []): { on: boolean; why?: string } {
+  if (p.mode === 'off') return { on: false, why: '不注入' };
+  if (!p.items[key]?.on) return { on: false, why: '已关闭' };
+  if (p.mode === 'auto' && cardMacros.includes(key)) return { on: false, why: '卡里已经写了，不重复注入' };
+  return { on: true };
+}
+
+/** Fill in anything an older or hand-edited preference object did not save. */
+export function normalizeInjectPrefs(raw: unknown): InjectPrefs {
+  const saved = raw && typeof raw === 'object' ? raw as Partial<InjectPrefs> : {};
+  const items = { ...INJECT_DEFAULTS.items };
+  if (saved.items && typeof saved.items === 'object') {
+    for (const { key } of INJECTS) {
+      const item = (saved.items as Partial<Record<InjectKey, Partial<InjectItem>>>)[key];
+      if (item && typeof item === 'object') items[key] = { ...items[key], ...item };
+    }
+  }
+  return {
+    mode: saved.mode === 'always' || saved.mode === 'off' || saved.mode === 'auto' ? saved.mode : INJECT_DEFAULTS.mode,
+    format: saved.format === 'json' || saved.format === 'toon' ? saved.format : INJECT_DEFAULTS.format,
+    items,
+  };
+}
 // The tavern joins prompts of the same place in key order: numbered keys keep 操作说明 → 数据结构 → 指南 → 变量 → 反馈.
 const KEY = (k: InjectKey) => `solve_inject_${INJECTS.findIndex(x => x.key === k) + 1}_${k}`;
 // SillyTavern extension_prompt_types / extension_prompt_roles
@@ -25,8 +78,8 @@ const MACROS: Record<InjectKey, RegExp> = {
 
 export function readInjectPrefs(scope: any): InjectPrefs {
   try {
-    const p = JSON.parse(scope.localStorage?.getItem(UPDATE_PREFS) ?? 'null')?.inject;
-    return p ? { ...INJECT_DEFAULTS, ...p, items: { ...INJECT_DEFAULTS.items, ...p.items } } : INJECT_DEFAULTS;
+    const saved = JSON.parse(scope.localStorage?.getItem(UPDATE_PREFS) ?? 'null');
+    return normalizeInjectPrefs(saved?.inject);
   } catch { return INJECT_DEFAULTS; }
 }
 
@@ -81,7 +134,7 @@ export function injectTexts(controller: SillyTavernController, format: InjectPre
   };
 }
 
-/** What the last generation got (debug panel, SOLVE.injection(), console). */
+/** What the last generation got (SOLVE.injection(), console). */
 export interface InjectionReport {
   at: number; type: string; dryRun: boolean;
   /** Why nothing was injected (whole turn). */

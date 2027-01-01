@@ -18,8 +18,6 @@ const KAMI_OPTIONS = {
   waitBeforeRequest: false,
   toastWarnings: false,
   enableGate: false,
-  enableStatusBar: false,
-  enableLauncher: false,
   cache: false as const,
 };
 

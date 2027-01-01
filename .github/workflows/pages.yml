@@ -1,50 +1,87 @@
-name: Deploy latest to GitHub Pages
+name: Publish stable SOLVE
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    paths: ['package.json']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: gh-pages
+  group: solve-pages
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      stable: ${{ steps.release.outputs.stable }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Only deploy a tagged stable version
+        id: release
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$(git rev-parse --verify "refs/tags/v$version^{commit}" 2>/dev/null)" == "$GITHUB_SHA" ]]; then
+            echo 'stable=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Skipping untagged or development build'
+          fi
       - uses: actions/setup-node@v7
+        if: steps.release.outputs.stable == 'true'
         with:
           node-version: '22'
           cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm run build:pages
-      - name: Publish _site to gh-pages orphan branch
+      - if: steps.release.outputs.stable == 'true'
+        run: npm ci --no-audit --no-fund && npm run build:pages
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.release.outputs.stable == 'true'
+        with:
+          path: _site
+
+  publish:
+    needs: build
+    if: needs.build.outputs.stable == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+      contents: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deployment
+      - uses: actions/download-artifact@v8
+        with:
+          name: github-pages
+          path: artifact
+      - name: Update the jsDelivr channel tag without creating a branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          cd _site
-          git init -b gh-pages
+          mkdir site
+          tar -xf artifact/artifact.tar -C site
+          cd site
+          test "$(node -p "require('./latest/version.json').commit")" = "$GITHUB_SHA"
+          git init -q
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "chore(gh-pages): publish latest (${GITHUB_SHA::7})"
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages:gh-pages
-      - name: Purge jsDelivr cache
+          git commit -qm "Publish SOLVE (${GITHUB_SHA::7})"
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" +HEAD:refs/tags/gh-pages
+      - name: Refresh jsDelivr
         run: |
-          for f in auto.js dynamic.js runtime.js debug-inline.html version.json kernel.min.js kernel-manifest.json kernel-loader.min.js; do
-            curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/latest/${f}" >/dev/null || true
+          for f in latest/{dynamic.js,runtime.js} {latest,kernel-v1}/{version.json,kernel.min.js,kernel-manifest.json,kernel-loader.min.js,LICENSE,NOTICE,SOURCE_CODE.md,THIRD_PARTY_NOTICES.txt} index.html; do
+            curl --max-time 15 -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/$f" >/dev/null || echo "::warning::Cache purge failed for $f"
           done
-          for f in kernel.min.js kernel-manifest.json kernel-loader.min.js version.json; do
-            curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/kernel-v1/${f}" >/dev/null || true
-          done
-          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/index.html" >/dev/null || true

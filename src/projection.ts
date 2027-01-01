@@ -6,7 +6,7 @@ import { selectGuides } from './guides.js';
 import { schemaText } from './schema-text.js';
 import { projectFacets } from './facets.js';
 import type { CompiledDefinition, Feedback, Json, LogicalState, View } from './types.js';
-import { applyProjectionRules, computedFor, imageReminder, listWarnings, migrationText, presetText } from './features.js';
+import { applyProjectionRules, computedFor, listWarnings, migrationText, presetText } from './features.js';
 import { DEFAULT_BLOCK_TAGS, type NamespaceBlockTags } from './parser.js';
 
 export interface ProjectionOptions { view?: View; paths?: string[] }
@@ -63,7 +63,6 @@ export function guide(def: CompiledDefinition, state: LogicalState, tag?: string
   const engine = tag ? [] : [
     ...(state.engineState.migration ? [migrationText(def, state.engineState.migration)] : []),
     ...listWarnings(def, state, parts => dormant(def, state, parts)),
-    ...imageReminder(def, state, parts => dormant(def, state, parts)),
     presetText(def, state),
   ];
   return [tag ? '' : def.guide ?? '', ...Object.entries(def.modules ?? {}).filter(([name]) => (!tag || tag === name) && isModuleEnabled(def, state, name)).map(([, m]) => m.guide ?? ''), ...selectGuides(def, state, tag), ...engine].filter(Boolean).join('\n');
@@ -74,7 +73,7 @@ export function sop(blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string 
   const mutualTag = blockTags.mutual ?? `${blockTags.model}_mutual`;
   return [
     '## SOLVE 变量操作说明',
-    `变量有变化时，可以在相关段落后分别写 <${modelTag}>…</${modelTag}>，也可以集中写在回复末尾。每块写一个 JSON 操作对象或操作对象数组。同一回复的多个块会按出现顺序合并执行，每项变化只写一次。没有变化可以不输出。<${mutualTag}> 记录的是玩家在状态栏里的操作，不要自己写。`,
+    `变量有变化时，可以在相关段落后分别写 <${modelTag}>…</${modelTag}>，也可以集中写在回复末尾。每块写一个 JSON 操作对象或操作对象数组。同一回复的多个块会按出现顺序合并执行，每项变化只写一次。没有变化可以不输出。<${mutualTag}> 记录的是玩家已提交的操作，不要自己写。`,
     '',
     '### 路径',
     '- 键名用 . 连接。已有的实体用 @ID 开头，不管它放在哪里：@lena.condition、@lena.items.cowrie.count。不属于实体的数据从根写起：meta.weather。新建实体写集合路径：characters.lena。',

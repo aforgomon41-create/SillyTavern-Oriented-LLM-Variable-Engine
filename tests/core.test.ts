@@ -2,7 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
 import { fixture } from './fixture.js';
-import { EntityGraph, parseOperations, extractBlocks, stripBlocks, toJson, toToon, project, registerMacros, compile, SolveCore } from '../src/index.js';
+import { EntityGraph, parseOperations, extractBlocks, stripBlocks, toJson, toToon, project, registerMacros, compile, compileStructure, guide, SolveCore } from '../src/index.js';
+import { compatibleAdoption } from '../src/adopt.js';
+import { buildCommit, headKey, restore } from '../src/history.js';
+import { hash } from '../src/json.js';
+import type { Archive, CompiledDefinition, LogicalState } from '../src/types.js';
 
 test('初始化默认值，@寻址与普通相同名字不混淆', async () => {
   const { core, state, def } = await fixture();
@@ -210,4 +214,91 @@ test('transform仅在输入边界运行；数值计算和已存状态校验不�
   assert.equal(calls, 1); assert.equal(result.state.data.x, 2);
   const set = await core.execute({ $set: { x: 3 } }, result.state);
   assert.equal(calls, 2); assert.equal(set.state.data.x, 4);
+});
+
+test('结构编译不再内置配图模块，imagePrompt 与 bgm 只作普通字段', async () => {
+  const def = await compile(compileStructure({
+    id: 'plain-media', version: '1',
+    fields: {
+      characters: { type: 'record', entity: 'character', of: { type: 'object', fields: {
+        name: { type: 'string' },
+        imagePrompt: { type: 'string' },
+        bgm: { type: 'string' },
+        portrait: { type: 'string' },
+      } } },
+    },
+    // 旧结构描述里的配乐配置不再进入定义。
+    ...({ bgm: { library: [{ id: 'theme', url: 'https://example.com/theme.mp3', moods: ['calm'] }] } } as object),
+  })) as CompiledDefinition;
+  assert.deepEqual(def.modules, {}, '不再自动生成 image / image_* 模块');
+  assert.equal(Object.keys(def.modules ?? {}).some(name => name === 'image' || name.startsWith('image_')), false);
+  assert.equal((def as { bgm?: unknown }).bgm, undefined, 'bgm 配置不写入定义');
+  assert.equal((def.display as { images?: unknown }).images, undefined, '不再生成 display.images');
+  assert.equal(def.display?.as?.['characters.*.imagePrompt'], undefined, 'imagePrompt 不再被强设成配图控件');
+  const core = new SolveCore(def), state = await core.initialize();
+  const result = await core.execute({ $set: { 'characters.alice': {
+    name: '爱丽丝', imagePrompt: '1girl, red hair', bgm: 'https://example.com/theme.mp3', portrait: 'https://example.com/a.png',
+  } } }, state);
+  assert.deepEqual((result.state.data.characters as any).alice, {
+    name: '爱丽丝', imagePrompt: '1girl, red hair', bgm: 'https://example.com/theme.mp3', portrait: 'https://example.com/a.png',
+  });
+  const changed = await core.execute({ $set: {
+    '@alice.portrait': 'https://example.com/b.png', '@alice.imagePrompt': '1girl, blue hair', '@alice.bgm': 'https://example.com/other.mp3',
+  } }, result.state);
+  assert.deepEqual((changed.state.data.characters as any).alice, {
+    name: '爱丽丝', imagePrompt: '1girl, blue hair', bgm: 'https://example.com/other.mp3', portrait: 'https://example.com/b.png',
+  });
+  const text = guide(def, changed.state);
+  assert.ok(!text.includes('配图'), '指南不再出现配图提醒');
+  assert.ok(!text.includes('生图'), '指南不再要求写生图提示词');
+});
+
+test('旧存档里的配图模块与音乐字段可读取，升级后保留图片链接和提示词', async () => {
+  const oldData = {
+    characters: { alice: { name: '爱丽丝', imagePrompt: '1girl, red hair', portrait: 'https://example.com/a.png', bgm: 'https://example.com/theme.mp3' } },
+    meta: { mood: 'calm' },
+  };
+  const oldState: LogicalState = {
+    data: oldData,
+    engineState: { activeModules: { image: true, image_characters: true, combat: true }, prefabLifecycle: {} },
+  };
+  const binding = { chatId: 'old-chat', messageId: 'm1', swipeId: 's0' };
+  const oldArchive: Archive = { version: '0.5', sessionId: 'old-session', definitionHash: 'old-fingerprint', geneses: {}, commits: {}, heads: {} };
+  const genesisId = 'genesis-old';
+  oldArchive.geneses[genesisId] = { id: genesisId, definitionHash: 'old-fingerprint', stateHash: await hash(oldState), state: oldState };
+  const root = await buildCommit(oldArchive, null, genesisId, oldState, oldState, binding, [], [], {}, '开场');
+  oldArchive.commits[root.id] = root;
+  oldArchive.heads[headKey(binding)] = root.id;
+
+  const def = await compile(compileStructure({
+    id: 'plain-media', version: '2',
+    fields: {
+      characters: { type: 'record', entity: 'character', of: { type: 'object', fields: {
+        name: { type: 'string' }, imagePrompt: { type: 'string' }, portrait: { type: 'string' }, bgm: { type: 'string' },
+      } } },
+      meta: { type: 'object', fields: { mood: { type: 'string' } } },
+    },
+    modules: { combat: { enabled: true } },
+  }));
+  const core = new SolveCore(def);
+  const { archive, commit } = await compatibleAdoption(core, oldArchive, root.id, binding, '开场');
+  const state = await restore(archive, commit.id);
+  assert.deepEqual(state.data.characters, oldData.characters, '旧存档的图片链接、配图提示词和音乐链接原样保留');
+  assert.deepEqual(state.data.meta, oldData.meta);
+  assert.deepEqual(state.engineState.activeModules, { combat: true }, '已移除的配图模块开关被清理，现存模块开关保留');
+  assert.equal(Object.hasOwn(state.engineState.activeModules, 'image'), false);
+  assert.equal(Object.hasOwn(state.engineState.activeModules, 'image_characters'), false);
+  const changed = await core.execute({ $set: {
+    '@alice.portrait': 'https://example.com/new.png', '@alice.imagePrompt': '1girl, blue hair', '@alice.bgm': 'https://example.com/new.mp3',
+  } }, state);
+  assert.equal((changed.state.data.characters as any).alice.portrait, 'https://example.com/new.png');
+  assert.equal((changed.state.data.characters as any).alice.imagePrompt, '1girl, blue hair');
+  assert.equal((changed.state.data.characters as any).alice.bgm, 'https://example.com/new.mp3');
+});
+
+test('公开入口不再导出 BGM、配图提示或官方数据结构', async () => {
+  const api = await import('../src/index.js');
+  for (const name of ['selectBgm', 'validateTracks', 'officialStructure', 'OFFICIAL_LISTS']) assert.equal(name in api, false, `index 不应再导出 ${name}`);
+  const features = await import('../src/features.js');
+  for (const name of ['selectBgm', 'validateTracks', 'imageReminder', 'isSafeMediaUrl', 'isSafeHttpOrMediaUrl']) assert.equal(name in features, false, `features 不应再导出 ${name}`);
 });

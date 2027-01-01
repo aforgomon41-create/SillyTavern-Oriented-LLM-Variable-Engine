@@ -52,7 +52,6 @@ export function mountLiveHud(SOLVE, mode, host) {
     const saved = await SOLVE.sessions.inspectArchive();
     if (await SOLVE.hash(saved.state) !== current || (await c.validateArchive()).some(r => !r.valid)) throw new Error('磁盘与内存不符');
   });
-  button('调试面板', async () => { SOLVE.openDebugger(); });
   root.append(output); doc.body.append(root); off = SOLVE.sessions.subscribe(render); render();
   return () => { stopped = true; off?.(); root.remove(); };
 }

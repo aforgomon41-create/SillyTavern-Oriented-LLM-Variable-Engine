@@ -14,8 +14,7 @@ export async function install(options: { kind?: Exclude<Carrier, 'native'> } = {
   }
   let disposed = false;
   let lease: ReturnType<ReturnType<typeof import('./host/install.js').installRuntime>['use']> | undefined;
-  const abort = new AbortController();
-  const cleanup = () => { disposed = true; abort.abort(); void lease?.dispose(); };
+  const cleanup = () => { disposed = true; void lease?.dispose(); };
   window.addEventListener('pagehide', cleanup, { once: true });
   try {
     // Loaded before and uninstalled since: the module is still in the page, start it again.
@@ -39,11 +38,8 @@ export async function install(options: { kind?: Exclude<Carrier, 'native'> } = {
       console.warn('[SOLVE] ' + text);
       try { host.toastr?.warning(text, 'SOLVE 版本提示', { timeOut: 8000 }); } catch { /* no toasts */ }
     }
-    const panel = await fetch(new URL('./debug-inline.html', import.meta.url), { signal: abort.signal });
-    if (!panel.ok) throw new Error(`SOLVE调试面板加载失败（${panel.status}）`);
-    const html = await panel.text();
     if (disposed) throw new Error('SOLVE加载期间脚本已停用');
-    lease = host.SOLVE.use({ kind: options.kind ?? 'dynamic', debugger: { html } });
+    lease = host.SOLVE.use({ kind: options.kind ?? 'dynamic' });
     return lease;
   } catch (error) { window.removeEventListener('pagehide', cleanup); throw error; }
 }

@@ -1,5 +1,7 @@
 # SOLVE 引擎与调试面板验证记录
 
+本文件记录各历史版本实测。历史界面及对应截图已从当前版本移除，旧记录仅用于追溯。
+
 ## 2026-12-21 原生删楼到 `#0` 楼与外部脚本篡改楼层变量保存放行修复
 
 基线：`main` @ `d985972`，环境：Node.js v22.19.0、Windows PowerShell。
@@ -164,7 +166,7 @@ DSH以用户允许的opendesign / deepseek-v4.1-flash / max完成只读核查，
 - 从保留的dev.3构建提取旧式固定样例指纹、IR摘要和作者快照摘要，写成独立常量回归；新版本逐项相同。函数规则不作为JSON函数入档，原包换版/缺失拒绝，异步收集前固定输入与函数引用。
 - 构建包实际运行conditional-guides示例，低生命值命中、治疗后不命中；内嵌父页面与原生API均检查getGuide导出。
 
-正文和条件在开局固定，本轮不实现会话内指南正文热更新、原生世界书关键词扫描或异步条件读取。现有guide/modules.guide继续保留。使用说明与完整示例见[authoring.md](authoring.md)和examples/conditional-guides.ts。
+正文和条件在开局固定，本轮不实现会话内指南正文热更新、原生世界书关键词扫描或异步条件读取。现有guide/modules.guide继续保留。使用说明与完整示例见[authoring.md](authoring.md)。
 
 DSH完成只读兼容性核查与实现审查，主代理复核并补齐无条件id规则、全局规则独立于模块开关、损坏数组/函数标记等检查；更改函数须更新作者包版本的约定已明确记录，不能声称自动检测闭包变化。所有文件修改由主代理完成。
 
@@ -182,7 +184,6 @@ DSH完成只读兼容性核查与实现审查，主代理复核并补齐无条�
 
 证据为 test-results/browser-png-dev3/page-evidence.json、after-export-check.json、final-check.json 和 report.json。3张临时卡及其聊天、2本临时书备份后清理；临时页面和测试服务关闭。171项自动测试与运行时代码保持不变，本轮补充文档、截图和分发资源复制规则后重新构建并核对开发包。
 
-![文件选择器导入卡保存到80HP，磁盘与固定声明检查通过](images/png-upload-dev3.png)
 
 ## 0.9.0-dev.3 缓存容量与新增作者入口页面验收（未发布）
 
@@ -208,7 +209,6 @@ DSH完成只读兼容性核查与实现审查，主代理复核并补齐无条�
 
 页面输出在 test-results/browser-dev3/page-evidence.json，包含修复前导入竞态以及修复后结果，不能把该数组所有项都计为通过。final-page-check.json、png-before.json、png-export-check.json、png-import-check.json 是独立磁盘/字节核对。原生API导出的PNG为86,077字节、内置3条世界书，再经真实原生import接口上传；首轮浏览器未返回下载路径，文件选择器上传被本地文件权限阻止。权限开放后的上传补验见上文；下载文件取得仍未验证。本轮页面导出副作用、内置书导入和后续页面操作的证据不能替代文件选择器验证。
 
-![导入角色独立保存到80HP，磁盘与固定声明检查通过](images/world-info-dev3.png)
 
 同一 dev.3 还在独立11452服务上再次运行 npm run test:world-info:host，原有5组原生接口检查全部通过，passed=true、cleanup=true，报告为 test-results/world-info-host.json。dev.2接口记录另存 world-info-host-dev2.json。
 
@@ -292,9 +292,7 @@ DSH 本轮启动获准，实际使用用户允许的 agent2api / deepseek-v4.1-f
 
 仍保留预览版范围：保存前失败/响应丢失的故障注入、旧格式升级主要依据真实接口及自动测试，不称作全部页面入口已点击；未验证其他浏览器、所有第三方另设保存入口或未加载当前引擎的旧页。不同浏览器或缺少 Web Locks 时没有跨客户端原子保存保证。
 
-![真实内嵌桌面面板](images/live-preview2-desktop.jpg)
 
-![真实内嵌手机面板](images/live-preview2-mobile.jpg)
 
 ## 0.8.4-preview.1 边界验收与本地交付
 
@@ -403,9 +401,7 @@ DSH 本轮启动获准，实际使用用户允许的 agent2api / deepseek-v4.1-f
 
 已人工查看并保留的有效截图：
 
-![真实酒馆内的原生调试面板](images/live-native-desktop.jpg)
 
-![手机端正式提交后的状态](images/live-mobile-operation.jpg)
 
 动态版和内嵌版的两张早期截图捕获在绘制前，为空白图，不作为视觉证据；相应功能依据实际界面读取、操作结果和聊天回读记录验证。
 

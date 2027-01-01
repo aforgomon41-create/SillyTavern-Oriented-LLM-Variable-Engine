@@ -2,18 +2,17 @@ import { z } from 'zod';
 import { assertJson, clone, fail, safeKey } from './json.js';
 import { EntityGraph } from './entities.js';
 import { checkActions, checkCond, checkCreate, checkEdit, type ActionSpec, type Cond, type CreateSpec, type EditSpec } from './interact.js';
-import type { BgmSpec, CompiledDefinition, ComputedRule, Definition, DisplaySpec, EntitySpec, GuideRule, Json, ListLimit, ModuleSpec, NumericRule, ProjectionRule, RefSpec, StampRule } from './types.js';
+import type { CompiledDefinition, ComputedRule, Definition, DisplaySpec, EntitySpec, GuideRule, Json, ListLimit, ModuleSpec, NumericRule, ProjectionRule, RefSpec, StampRule } from './types.js';
 
 /**
- * Declarative, JSON-serialisable structure description. It is the "standard" that the
- * status bar renders and the structure editor edits; it compiles to an ordinary Definition.
+ * Declarative, JSON-serialisable structure description. It compiles to an ordinary Definition.
  */
 export type FieldType = 'object' | 'record' | 'array' | 'string' | 'int' | 'number' | 'bool' | 'enum' | 'ladder' | 'ref' | 'refs' | 'oneOf';
 export type SpoilerLevel = 'public' | 'spoiler' | 'hidden';
 export interface FieldNode {
   type: FieldType;
   label?: string;
-  /** Explanation for the player (status bar, structure editor). */
+  /** Explanation for the player. */
   desc?: string;
   /** Explanation for the model (the 数据结构 prompt); falls back to `desc`. Presentation only, not in the fingerprint. */
   hint?: string;
@@ -56,11 +55,11 @@ export interface FieldNode {
   sections?: { label: string; keys: string[] }[];
   readonly?: boolean;
   internal?: boolean;
-  /** The player may change this value from the status bar (see src/interact.ts). */
+  /** The player may change this value (see src/interact.ts). */
   edit?: true | EditSpec;
   /** Buttons on each entry (record / array) or on this object (see src/interact.ts). */
   actions?: Record<string, ActionSpec>;
-  /** record of objects: a form to add an entry from the status bar (see src/interact.ts). */
+  /** record of objects: a form to add an entry (see src/interact.ts). */
   create?: CreateSpec;
 }
 export interface StructureModule { label?: string; enabled?: boolean; parent?: string; exclusive?: string; guide?: string }
@@ -81,7 +80,6 @@ export interface StructureDescription {
   templates?: Definition['templates'];
   /** Presentation only: layout, render switch, spoiler exemptions, etc. */
   display?: Omit<DisplaySpec, 'labels' | 'spoiler' | 'as' | 'fields'>;
-  bgm?: BgmSpec;
 }
 
 const TYPES = new Set<FieldType>(['object', 'record', 'array', 'string', 'int', 'number', 'bool', 'enum', 'ladder', 'ref', 'refs', 'oneOf']);
@@ -295,7 +293,6 @@ export function compileStructure(description: StructureDescription): Definition 
   const out: Collected = { entities: [], refs: [], typedRefs: [], uniqueHolds: [], modulePaths: {}, numeric: {}, lists: {}, computed: {}, stamps: {}, readonly: [], internal: [], labels: {}, spoiler: {}, as: {}, fields: {} };
   const root = build({ type: 'object', fields: description.fields }, [], out, modules, false);
   const declared: Record<string, StructureModule> = { ...(description.modules ?? {}) };
-  const images = imageFields(out, declared);
   const moduleSpecs: Record<string, ModuleSpec> = {};
   for (const [name, m] of Object.entries(declared)) {
     safeKey(name);
@@ -327,52 +324,16 @@ export function compileStructure(description: StructureDescription): Definition 
     ...(Object.keys(out.computed).length ? { computed: out.computed } : {}),
     ...(description.projection?.length ? { projection: clone(description.projection) } : {}),
     ...(description.groups ? { groups: clone(description.groups) } : {}),
-    ...(description.bgm ? { bgm: clone(description.bgm) } : {}),
     ...(out.uniqueHolds.length ? { uniqueHolds: out.uniqueHolds } : {}),
     ...(description.prefabs && Object.keys(description.prefabs).length ? { prefabs: clone(description.prefabs) } : {}),
     ...(description.templates && Object.keys(description.templates).length ? { templates: clone(description.templates) } : {}),
     display: { ...(clone(description.display ?? {}) as DisplaySpec), labels: out.labels, spoiler: out.spoiler, as: out.as, fields: out.fields,
-      ...(images.length ? { images: images as unknown as Json } : {}),
       ...(description.label ? { title: description.label } : {}) },
     runtimeBindings: { build: `structure:${description.id}@${description.version}`, dependencies: { typedRefs: typedRefs.length ? 'v1' : 'none', ...(typedRefs.length ? { refTargets: typedRefs } : {}) } },
     // References must point at entities of the declared type (entity IDs are global).
     ...(typedRefs.length ? { validateState: (state) => checkRefTypes(definition as CompiledDefinition, state as any, typedRefs) } : {}),
   };
   return definition;
-}
-/** Module of every image prompt, and the parent switch of them all. */
-export const IMAGE_MODULE = 'image';
-export const IMAGE_FIELD = 'imagePrompt';
-const IMAGE_GUIDE = '配图：新建角色、地点等实体时和其他字段一起写上 imagePrompt（生图用的英文 tags，逗号分隔，只描述画面内容：外貌、服装、神态或景物，不写画风、画质词）；外貌、服装或场景明显变化时改写它，界面会据此重新生图。';
-export interface ImageField { path: string; owner: string; module: string; label: string; shape: 'portrait' | 'landscape' | 'square' }
-/**
- * Image generation is a built-in module: every string field named `imagePrompt` belongs to it. The module `image`
- * (配图) is the overall switch, off by default; each prompt field gets its own child module (e.g. `image_characters`)
- * for a per-field switch. A field that already sits in an author's module needs both on. The author may declare
- * either module to change its label, default or guide.
- */
-function imageFields(out: Collected, declared: Record<string, StructureModule>): ImageField[] {
-  const paths = Object.keys(out.fields).filter(p => p.split('.').at(-1) === IMAGE_FIELD);
-  const found: ImageField[] = [];
-  for (const path of paths) {
-    if ((out.fields[path] as { type?: string }).type !== 'string') problem(path, `${IMAGE_FIELD} 是生图提示词，只能是文字`);
-    const owner = path.split('.').slice(0, -1);
-    const collection = owner.at(-1) === '*' ? owner.slice(0, -1) : owner;
-    const base = 'image_' + (collection.filter(k => k !== '*').join('_') || 'root');
-    let name = base;
-    for (let i = 2; found.some(f => f.module === name); i++) name = base + i;
-    const label = out.labels[collection.join('.')] ?? collection.at(-1) ?? '配图';
-    const type = out.entities.find(e => e.path === collection.join('.'))?.type;
-    const shape = type === 'character' ? 'portrait' : type === 'place' ? 'landscape' : 'square';
-    found.push({ path, owner: owner.join('.'), module: name, label, shape });
-    (out.modulePaths[name] ??= []).push(path);
-    out.as[path] ??= IMAGE_FIELD;
-    const meta = out.fields[path] as Record<string, Json>;
-    meta.hint ??= '生图用的画面 tags（英文，逗号分隔）';
-    declared[name] = { label, ...declared[name], parent: IMAGE_MODULE };
-  }
-  if (found.length) declared[IMAGE_MODULE] = { label: '配图', enabled: false, guide: IMAGE_GUIDE, ...declared[IMAGE_MODULE] };
-  return found;
 }
 function groupMembers(modules: Record<string, ModuleSpec>): Record<string, string[]> {
   const groups: Record<string, string[]> = Object.create(null);

@@ -1,7 +1,7 @@
 import { at, assertJson, canonical, clone, expand, fail, matches, pointer, safeKey } from './json.js';
 import { EntityGraph } from './entities.js';
 import { dormant } from './schema.js';
-import type { BgmTrack, CompiledDefinition, ComputedFormula, Data, Definition, Feedback, Json, ListLimit, LogicalState, PendingMigration, ProjectionRule, SettingsPatch } from './types.js';
+import type { CompiledDefinition, ComputedFormula, Data, Definition, Feedback, Json, ListLimit, LogicalState, PendingMigration, ProjectionRule, SettingsPatch } from './types.js';
 
 /* ---------- computed fields ---------- */
 
@@ -286,28 +286,6 @@ export function listWarnings(def: CompiledDefinition, state: LogicalState, isDor
   return lines;
 }
 
-/**
- * 配图: entities whose image prompt is switched on but still empty (typically those created before 配图 was turned
- * on). Named every turn until written, so the model fills them in without being told to rewrite anything else.
- */
-export function imageReminder(def: CompiledDefinition, state: LogicalState, isDormant: (parts: string[]) => boolean): string[] {
-  const fields = ((def.display as { images?: { path: string; owner: string }[] } | undefined)?.images ?? []);
-  const missing: string[] = [];
-  for (const f of fields) {
-    const field = f.path.split('.').at(-1)!;
-    for (const found of expand(state.data, f.owner)) {
-      if (!found.value || typeof found.value !== 'object' || Array.isArray(found.value)) continue;
-      const prompt = (found.value as Record<string, unknown>)[field];
-      if (typeof prompt === 'string' && prompt.trim()) continue;
-      if (isDormant([...found.parts, field])) continue;
-      missing.push('@' + found.parts.at(-1) + '.' + field);
-    }
-  }
-  if (!missing.length) return [];
-  const MAX = 12, shown = missing.slice(0, MAX);
-  return [`【配图】这些实体还没有生图提示词：${shown.join('、')}${missing.length > MAX ? ` 等 ${missing.length} 个` : ''}。请在本次更新中用 $set 写上（英文 tags，逗号分隔，只描述画面内容）。`];
-}
-
 /* ---------- declarative projection ---------- */
 
 function valueAt(data: Data, path: string): unknown { return at(data, path.split('.'), false); }
@@ -364,80 +342,4 @@ export function describeProjection(rules: ProjectionRule[] | undefined): Json | 
   if (!rules?.length) return undefined;
   for (const rule of rules) for (const value of Object.values(rule)) if (typeof value === 'string') value.split('.').forEach(part => part !== '*' && safeKey(part));
   return clone(rules) as unknown as Json;
-}
-
-/* ---------- background music ---------- */
-
-export function isSafeMediaUrl(value: unknown, kind: 'image' | 'audio'): value is string {
-  if (typeof value !== 'string') return false;
-  const url = value.trim();
-  if (!url || /[\u0000-\u001f\u007f]/u.test(url)) return false;
-  if (url.startsWith('/')) {
-    if (url.startsWith('//')) return false;
-    const clean = url.split(/[?#]/u)[0]!;
-    if (clean.split('/').includes('..')) return false;
-    return !/^\/api(?:\/|$)/iu.test(clean);
-  }
-  if (/^blob:/iu.test(url)) return true;
-  if (kind === 'image') {
-    if (/^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/iu.test(url)) return true;
-    return false;
-  }
-  if (/^data:audio\/[a-z0-9.+-]+(?:;[^,]*)?,/iu.test(url)) return true;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch { return false; }
-}
-export function isSafeHttpOrMediaUrl(value: unknown, kind: 'image' | 'audio'): value is string {
-  if (isSafeMediaUrl(value, kind)) return true;
-  if (kind === 'image' && typeof value === 'string') {
-    const url = value.trim();
-    if (!url || /[\u0000-\u001f\u007f]/u.test(url)) return false;
-    try { const parsed = new URL(url); return parsed.protocol === 'https:' || parsed.protocol === 'http:'; } catch { return false; }
-  }
-  return false;
-}
-
-export interface BgmSelection { track?: BgmTrack; url?: string; source: 'place' | 'region' | 'mood' | 'none'; mood?: string; place?: string }
-/** Pick music: current place → ancestor regions → library tracks matching the scene mood. */
-export function selectBgm(def: Definition, state: LogicalState, extra: BgmTrack[] = [], options: { seed?: number; moodPool?: BgmTrack[] } = {}): BgmSelection {
-  const spec = def.bgm;
-  if (!spec) return { source: 'none' };
-  const library = [...(spec.library ?? []), ...extra];
-  const resolve = (value: unknown): { track?: BgmTrack; url?: string } | undefined => {
-    if (typeof value !== 'string' || !value) return undefined;
-    const track = library.find(t => t.id === value);
-    if (track) return isSafeMediaUrl(track.url, 'audio') ? { track, url: track.url } : undefined;
-    return isSafeMediaUrl(value, 'audio') ? { url: value } : undefined;
-  };
-  const places = spec.places ? valueAt(state.data, spec.places) as Record<string, any> | undefined : undefined;
-  const current = spec.location ? valueAt(state.data, spec.location) : undefined;
-  if (places && typeof current === 'string') {
-    const seen = new Set<string>();
-    for (let cursor: unknown = current, first = true; typeof cursor === 'string' && !seen.has(cursor) && Object.hasOwn(places, cursor) && places[cursor]; first = false) {
-      seen.add(cursor);
-      const hit = resolve(places[cursor]?.[spec.field ?? 'bgm']);
-      if (hit) return { ...hit, source: first ? 'place' : 'region', place: cursor };
-      cursor = spec.parent ? places[cursor]?.[spec.parent] : undefined;
-    }
-  }
-  const mood = spec.mood ? valueAt(state.data, spec.mood) : undefined;
-  if (typeof mood === 'string') {
-    const tracks = (options.moodPool ? [...(spec.library ?? []), ...options.moodPool] : library).filter(t => t.moods.includes(mood) && isSafeMediaUrl(t.url, 'audio'));
-    if (tracks.length) {
-      // Stable choice per mood (and seed), so re-renders do not reshuffle the music.
-      let h = 0; for (const c of mood) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-      const track = tracks[(h + (options.seed ?? 0)) % tracks.length]!;
-      return { track, url: track.url, source: 'mood', mood };
-    }
-  }
-  return { source: 'none', ...(typeof mood === 'string' ? { mood } : {}) };
-}
-export function validateTracks(tracks: unknown): BgmTrack[] {
-  if (!Array.isArray(tracks)) fail('BGM_LIBRARY', '曲库必须是数组');
-  return tracks.map((t: any) => {
-    if (!t || typeof t.id !== 'string' || !t.id || !isSafeMediaUrl(t.url, 'audio') || !Array.isArray(t.moods) || t.moods.some((m: unknown) => typeof m !== 'string')) fail('BGM_LIBRARY', '曲目需要 id、合法音频 url 与 moods 字符串数组');
-    return { id: t.id, url: t.url.trim(), moods: [...t.moods], ...(typeof t.title === 'string' ? { title: t.title } : {}) };
-  });
 }

@@ -144,7 +144,7 @@ export async function compilePrepared(definition: Definition): Promise<CompiledD
     ...(facets ? { facets: Object.freeze(facets) as typeof facets } : {}),
     fingerprint, schemaShape, outputShape, storedSchema, structuralSchema: storedProjection(storedSchema, true) };
 }
-/** Behavior-relevant engine rules. bgm and display are presentation and stay outside the fingerprint. */
+/** Behavior-relevant engine rules. display is presentation and stays outside the fingerprint. */
 function describeEngineRules(definition: Definition): Json | undefined {
   const keys = (path: string) => path.split('.').forEach(part => { if (part !== '*') safeKey(part); });
   const rules: Record<string, Json> = {};

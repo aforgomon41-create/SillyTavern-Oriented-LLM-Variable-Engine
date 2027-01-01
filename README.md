@@ -1,171 +1,70 @@
-# SOLVE · SillyTavern-Oriented-LLM-Variable-Engine
+# SOLVE · 酒馆变量引擎
 
-[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-365c49.svg)](LICENSE)
-[![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-647063.svg)](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0)
+**SOLVE 0.10.1** 为 SillyTavern 1.19.x 的单角色聊天管理变量。角色卡或预设作者定义要记录的内容，模型在回复里写出变化，SOLVE 校验、执行并保存结果。
 
-本项目以 **SOLVE Kernel v1** 为主。预设、脚本和角色卡作者可以直接使用[独立内核包](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/download/v0.9.0/SOLVE-kernel-0.9.0.zip)，或通过[在线加载器](docs/kernel-components.md)接入。使用预设自带的 SOLVE 时，请按预设说明安装。需要现成状态栏和调试台的玩家可选下方的完整版。
+[下载正式版](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/latest) · [在线加载](https://aforgomon41-create.github.io/SillyTavern-Oriented-LLM-Variable-Engine/) · [作者指南](docs/authoring.md) · [接口文档](docs/debug-api.md) · [MIT 许可](LICENSE)
 
-面向 **SillyTavern 1.19.x 单角色聊天**的结构化变量引擎。模型在回复里输出 JSON 操作，引擎按数据结构校验并执行，结果随聊天保存，删楼、切换回复、分支都能准确回到对应状态。玩家在状态栏里查看和修改变量，作者用声明式的数据结构描述字段、规则和状态栏布局。
+## 一次购买如何记账
 
-![酒馆里的 SOLVE 状态栏：角色页](docs/images/statusbar-desktop-role.jpg)
-
-| 社交页（电脑） | 角色页（手机） |
-| --- | --- |
-| ![社交页](docs/images/statusbar-desktop-social.jpg) | ![手机角色页](docs/images/statusbar-mobile-role.jpg) |
-
-当前版本 **0.9.0**（正式版）。截图为本机酒馆实际页面，使用官方数据结构和示例数据。界面设计预览（含进入聊天检测等尚未接入酒馆的部分）：[设计预览](https://aforgomon41-create.github.io/sillytavern-kami-preset/solve/preview/)。
-
-## 安装
-
-1. 从 [Releases](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/tag/v0.9.0) 下载 `SOLVE-native-0.9.0.zip`。
-2. 解压到酒馆的第三方扩展目录 `public/scripts/extensions/third-party/`，得到独立的 `solve/` 文件夹，`manifest.json` 直接位于其中。
-3. 重载酒馆，左下角魔法棒菜单里出现 **SOLVE 设置**、**SOLVE 调试**、**SOLVE 结构制作** 三个入口。
-
-另有 dynamic（托管 `solve/` 目录，作者脚本导入 `dynamic.js`；只用官方数据结构时，角色脚本里一行 `import '…/auto.js'` 即可）和 embedded（酒馆助手脚本 JSON）两种分发，三种用同一份构建，见 [分发与安装](docs/distributions.md)。每个包都附带对应的 `SOURCE_CODE.zip`。
-
-## 快速开始：用官方数据结构
-
-官方数据结构给没有自带变量的角色卡补上一套开箱即用的变量：角色（属性、能力、状态、动机、关系）、物品与货币、地点与地图、势力、建筑、设定与伏笔、时间天气和场景情绪。规格见 [官方数据结构](docs/official-structure.md)。
-
-在酒馆助手里给角色卡加一个脚本（每次页面加载运行一次）：
-
-```js
-await SOLVE.register(SOLVE.compileStructure(SOLVE.officialStructure), { characters: ['角色文件名.png'] });
-```
-
-给模型看的内容（操作说明、数据结构、指南、当前变量、上轮反馈）由 SOLVE 在每次生成前自动注入，不用手写。位置和开关在 ⚙ 设置 › 变量更新 › 提示词注入里调（最前面、并入系统提示末尾、聊天记录之前、聊天记录中某个深度、并入玩家最后一句、最末尾），默认：操作说明、数据结构和指南放在聊天记录之前，变量放在聊天记录倒数第 2 条之前，反馈放在最后。想自己决定放在哪里，也可以在角色描述、世界书或预设里写宏，写了的那一段就不再自动注入：
+假设作者定义了金币和药水数量。角色用 30 枚金币买下 1 瓶药水，模型可以在回复中附上这段指令。
 
 ```text
-{{solve_SOP}}
-{{solve_schema}}
-{{solve_guide}}
-当前变量：{{solve_toon}}
-```
-
-开始聊天后，模型可以在同一条回复里分段写多个 `<solve_operate>` 操作块，也可以集中写在末尾。SOLVE 按出现顺序合并为一批操作，执行后更新状态栏，保留原始正文。个别块无法解析时会跳过并标明位置，其他有效块继续执行。需要一起成功或一起撤回的操作请放在同一 `$group` 中。
-
-扩展不会自动给未注册的角色卡启用 SOLVE；进入聊天时自动检测卡片自带变量（MVU / ERA / SOLVE）并询问是否使用默认结构的功能正在做，界面见设计预览。
-
-## 状态栏
-
-状态栏按数据结构里声明的布局渲染，任何符合标准的结构都能显示，不只官方结构。
-
-- **横条 / 按钮 / 面板**：平时是一条显示地点、时间、天气、在场角色的横条，可收成按钮；点开是面板。电脑上是侧栏导航，手机上是底部弹出的页签。
-- **页面**：人物卡（立绘、量表、状态、效果、货币、属性、能力、背包、任务、档案）、关系图与人物列表、地图、图鉴、势力、设定、建筑等，由作者在结构里组合。
-- **玩家操作**：作者允许的字段可以直接改，按钮可以使用、装备、交给、丢弃，可以新建条目；操作先预演再提交，记入聊天，下一轮以一句旁白告诉模型，可以撤销。
-- **⚙ 设置**：模块开关、清单上限、变化上限（按聊天保存）；剧透显示、皮肤、背景音乐与自己的曲目（本机）。「变量更新」里的提示词注入已生效；「数据结构」和更新方式、独立操作模型的设置目前只有界面，开关还不生效。
-- **皮肤**：有卡密预设时跟随它的皮肤，单独使用时用 SOLVE 自带的皮肤；支持浅色和深色。
-
-## 变量操作
-
-模型在 `<solve_operate>` 里输出一个操作对象或按顺序执行的对象数组。实体用 `@ID` 开头定位（`@erin.items.gold.count`），其他数据从根写起（`meta.weather`）。
-
-| 算子 | 写法 | 作用 |
-| --- | --- | --- |
-| `$set` | `{路径: 值}` | 写入；对象只合并写到的键。集合下写新 ID 等于新建实体 |
-| `$inc` | `{路径: 数}` | 加减数值 |
-| `$transfer` | `{来源: {目标: 数}}` | 从来源转给目标，总数守恒（付钱、交易、存取） |
-| `$push` / `$pull` | `{数组路径: 元素}` | 追加 / 删除数组元素 |
-| `$createEntity` | `{"集合.新ID": {字段}}` | 新建实体；`$from` 以模板或预制为底 |
-| `$move` / `$swap` | `{路径A: 路径B}` | 搬移 / 交换 |
-| `$unset` / `$deleteEntity` | `"路径"` 或数组 | 删除字段 / 删除实体 |
-| `$group` | `[操作对象, …]` | 按顺序执行，全部成功才生效，否则整组撤回 |
-
-任何值都可以写 `{"$valueOf": "路径", "$mul": 系数}` 读取已有的值。数值上下限、单次变化上限、清单上限、独一无二的物品由引擎按结构处理，被修正或失败的操作会在下一轮反馈给模型。完整说明就是 `{{solve_SOP}}` 的内容，可在调试工作台的「上下文预览」里查看。
-
-```json
+<solve_operate>
 {"$group":[
-  {"$transfer":{"@erin.items.gold.count":{"@mira.items.gold.count":30}}},
-  {"$inc":{"@erin.items.healing_draught.count":1}}
+  {"$inc":{"gold":-30}},
+  {"$inc":{"potions":1}}
 ]}
+</solve_operate>
 ```
 
-## 宏
+如果角色原有 50 枚金币和 2 瓶药水，执行后就有 20 枚金币和 3 瓶药水。`$group` 把扣款和收货放在同一组，任一步执行失败，整组都会撤回。
 
-| 宏 | 内容 |
-|---|---|
-| `{{solve_SOP}}` | 怎么写 `<solve_operate>`：每个算子的用法、执行规则和示例 |
-| `{{solve_schema}}` | 数据结构：开启模块里每个可写字段的键名、类型、取值范围和说明（字段的 `hint`，没有时用 `desc`）。用 Zod 直接写、没有结构声明的定义输出空 |
-| `{{solve_guide}}` | 跨字段的规则：总指南、开启模块的规则、满足条件的指南，以及迁移和清单整理提示 |
-| `{{solve_toon}}` / `{{solve_json}}` | 当前启用模块的状态（同一投影，两种格式） |
-| `{{solve_toon::narrative}}` / `{{solve_json::narrative}}` | 去除 internal 字段 |
-| `{{solve_toon::operator}}` / `{{solve_json::operator}}` | 去除 readonly 字段 |
-| `{{solve_toon::@erin.condition, meta.weather}}` | 局部投影 |
-| `{{solve_val::@erin.condition}}` | 单值 |
-| `{{solve_feedback}}` | 上一轮的反馈 |
+SOLVE 将变化记在对应的回复上。切换候选回复、进入分支或重新打开聊天时，它会根据选中的历史恢复变量。脚本可以读取单个字段、订阅变化，也可以查询一条回复改动了什么。
 
-readonly/internal 是披露策略，不是写权限。`@` 只标记投影中的实体，真实键不带 `@`。宏只读已归档且对应当前选中历史的状态。
+## 怎么开始
 
-## 给作者
+**使用现成角色卡或预设**时，先看作者的安装说明。已经集成 SOLVE 的预设通常无需再装一份。SOLVE 不附带默认人物属性、背包或状态栏，变量结构和显示方式由作者提供。已有聊天需要匹配的定义，使用前请备份。
 
-- **数据结构**：`compileStructure` 把 JSON 可序列化的字段树编译成定义，显示名、剧透等级、控件和状态栏布局不进入定义指纹。格式见 [官方数据结构 §11](docs/official-structure.md)，可以从官方结构改起。
-- **作者工具与世界书**：`SOLVE.author()` 内联规则、多文件组合、世界书 `[SOLVE:…]` 条目、条件指南和 Facet，见 [作者接入](docs/authoring.md)。
-- **更新方式**：随正文输出，或独立操作模型（独立连接预设或自定义请求函数，支持超时与取消），在注册时用 `attach: { mode }` 指定。
-- **结构制作**：可视化编辑字段蓝图、模块、状态栏布局、交互、提示词、视图、开局数据和音乐，从左下角魔法棒菜单 › SOLVE 结构制作 打开；目前从官方数据结构起步，成果下载为 .js / .json，直接写进世界书还没接通。
+**自己写预设或脚本**时，按需要选一种接入方式。
 
-注册后切换聊天会自动恢复（页面上有 SOLVE 界面时，还没有存档的聊天先弹窗让玩家选结构，见下）；旧聊天按定义指纹寻找原版本；缺少时，优先在当前定义下逐条重算接管，若新增/删减字段则自动平滑迁移并保留已有进度，仅对已有字段执行规则不兼容的改严变化拒绝。指纹只包含影响执行结果的规则，模块指南、显示名、条件指南等提示词文字不进入指纹。`SOLVE.attach()` 可单次手动绑定，`SOLVE.detach()` 停止自动绑定。控制器方法：`processMessage(index)`、`submit(batch, {actionId, index})`、`setModule(name, enabled)`、`setSettings(patch)`、`replayMessage(index)`、`replayFrom(index)`、`dispose()`。
-
-作者函数与历史：输入 schema 的 transform 只在输入边界运行；跨字段规则用 `validateState`。时间、随机数、远程结果在调用前准备并以 authorInputs 归档，Replay 复用这些值，Restore 不执行作者函数或模型请求。函数行为变化时必须更新定义版本。
-
-## 调试面板与结构制作
-
-左下角魔法棒菜单 › **SOLVE 调试** 打开调试面板：概览、状态、历史、操作台（预演与提交）、提示词、结构、日志；没绑定时显示原因和已注册的定义。**SOLVE 结构制作** 打开结构制作：从官方数据结构起步修改字段、模块、状态栏布局、交互、提示词、视图、开局数据和音乐，检查后下载为角色脚本（.js）或 JSON；直接写进世界书还没接通。**SOLVE 设置** 打开状态栏的设置页（当前聊天没启用 SOLVE 时会提示）。
-
-旧版调试工作台仍可用 `SOLVE.openDebugger()` 打开：状态树与路径查询、操作预演与提交、历史对比与重放、上下文预览（JSON/TOON/指南/操作说明/反馈/独立操作提示词，带字数）、诊断日志与报告。查询和预演不保存聊天；报告里可能含变量值，分享前请检查。接口见 [调试 API](docs/debug-api.md)。
-
-## 酒馆助手变量
-
-在酒馆助手的变量面板展开 `solve`：
-
-| 位置 | 字段 | 内容 |
+| 使用场景 | 下载包 | 接入方式 |
 | --- | --- | --- |
-| 楼层变量 | `solve.operations` | 此回复的有序动作记录，含来源与操作指令 |
-| 楼层变量 | `solve.dataPatch` / `solve.enginePatch` | 数据与引擎状态的实际变化 |
-| 楼层变量 | `solve.commit` | 短提交编号、父提交、校验索引与绑定 |
-| 楼层变量 | `solve.feedback` / `solve.aliases` | 执行反馈与实体别名 |
-| 聊天变量 | `solve.data` / `solve.engineState` | 当前已确认的数据快照与引擎状态 |
-| 聊天变量 | `solve.headId` / `solve.stateHash` / `solve.ready` | 快照对应提交、校验值和是否可用于当前聊天 |
+| 脚本自行管理变量和模型输入 | `SOLVE-kernel` | [加载 Kernel v1](docs/kernel-components.md)，为脚本开辟独立的变量空间 |
+| 在酒馆内共享运行环境 | `SOLVE-native` | 将 `solve` 文件夹放到自定义扩展目录，重载酒馆 |
+| 从网址加载脚本 | `SOLVE-dynamic` | 托管整个 `solve` 目录，从 `dynamic.js` 导入并调用 `install()` |
+| 把运行环境随卡分发 | `SOLVE-embedded` | 在酒馆助手中导入 `tavern-helper-script.json` |
 
-切换回复会同步活跃快照；预演不写入。保存失败时保留上次确认状态，`ready` 标为 false。楼层默认格式为 3，也可在所有设备升级后选择[精简格式 4](docs/storage-format.md)，JSON Patch 是唯一正式变更格式；旧聊天自动无损迁移。请通过操作 API 修改正式状态，脚本读取方式见 [调试 API](docs/debug-api.md#酒馆助手标准变量)。
+[各安装包的详细步骤](docs/distributions.md) · [完整源码与校验文件](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/latest)
 
-## 开发
+## 作者示例
 
-要求 Node.js 22 或更新版本。
+在酒馆助手的角色脚本中运行以下代码。它为当前打开的单角色聊天注册上面用到的两个字段。请在测试角色的新聊天里试用。
 
-```sh
-npm ci
-npm run check      # 类型、全部回归（284 项）、三载体构建与 Bundle 验证
-npm run dev        # 本机调试工作台演示，默认 http://127.0.0.1:4173/debug.html?demo=1
-npm run package    # 打包到 artifacts/releases/<版本>/
-npm run test:release
+```js
+const { install } = await import(
+  'https://aforgomon41-create.github.io/SillyTavern-Oriented-LLM-Variable-Engine/latest/dynamic.js'
+);
+const solve = await install();
+const { z } = solve;
+const ctx = window.parent.SillyTavern.getContext();
+
+await solve.register({
+  id: 'shop-demo',
+  version: '1.0.0',
+  schema: z.object({
+    gold: z.number().int().min(0).default(50),
+    potions: z.number().int().min(0).default(2)
+  }),
+  initialData: {}
+}, { characters: [ctx.characters[ctx.characterId].avatar] });
 ```
 
-真实酒馆验收脚本在 `scripts/live-*.mjs`（需要本机测试酒馆和假模型，用法见各脚本开头）。
+在预设中加入 `{{solve_SOP}}` 让模型看到操作规则，用 `{{solve_json}}` 提供当前状态，用 `{{solve_feedback}}` 提供上一轮的执行反馈。只想读取金币时，可以使用 `{{solve_val::gold}}`。
 
-| 目的 | 入口 |
-| --- | --- |
-| 参与开发、Agent 固定分支和合并 | [协作指南](CONTRIBUTING.md) |
-| 编写角色定义、世界书和条件指南 | [作者接入](docs/authoring.md) |
-| 官方数据结构与结构描述格式 | [官方数据结构](docs/official-structure.md) |
-| 设计、接口、验收和交付文档 | [文档目录](docs/README.md) |
-| 完成情况与接手任务 | [当前状态](docs/implementation-status.md) |
-| 变更记录 | [CHANGELOG](CHANGELOG.md) |
+- [定义变量和规则](docs/authoring.md) · [读取、提交与恢复](docs/debug-api.md) · [存档格式](docs/storage-format.md)
+- [文档目录](docs/README.md) · [构建与验证](CONTRIBUTING.md) · [授权说明](docs/licensing.md)
 
-## 当前边界
 
-- 已验证 SillyTavern 1.19 单聊（兼容检查放宽至 1.18+，低于时仅提示不硬阻塞）；原生保存采用轻量串行对齐与提示，不阻塞酒馆原生保存或未绑定聊天。
-- 进入聊天时的变量框架检测（自动识别无变量卡与 MVU/ERA 避让）及未绑定状态下全局「SOLVE 设置」已接通；玩家可选的独立操作模型界面已就绪，核心调度仍在完善。
-- 结构制作只能从官方数据结构起步，不能直接写进世界书；自制视图（视图页）引擎还不读取。
-- 同一页面多个版本的 SOLVE 会自动由高版本接管旧版本并给出提示（不再整页崩溃）；浏览器、IndexedDB 和真实保存的大规模长期回归仍在推进。
+## 许可
 
-实施规范：`docs/backend-design.md`。主企划保留原文件名。
-
-## 开源协议
-
-从 **0.7.1** 开始，本项目采用 **[GNU AGPL v3，仅限第 3 版（AGPL-3.0-only）](LICENSE)**，具有强互惠性（通常称“开源传染力”）：分发修改版或构成同一程序的衍生作品时，需按协议提供对应源码并保留相同许可；修改版若支持通过网络与用户交互，还须向这些用户显著提供免费获取该版本对应源码的机会。协议允许商用。
-
-源码与构建入口见本仓库，面板页脚提供源码及协议链接。独立作品仅与本项目一同存放、普通聊天数据或单纯使用本项目，并不会因此自动全部改为 AGPL；具体范围以协议正文为准。分发或部署修改版时，应提供自己的实际对应源码，不能只链接未修改的上游版本。详见 [授权与版本说明](docs/licensing.md)。
-
-**已发布的 0.7.0 曾采用 Apache-2.0，已授出的许可无法追溯撤回。** 其标签与历史安装包保留原许可；当前版本和后续版本以各自声明为准。
-
-第三方依赖继续遵循各自协议。浏览器构建包中的 `THIRD_PARTY_NOTICES.txt` 保留所包含依赖的授权内容，项目声明见 [NOTICE](NOTICE)。
+SOLVE 采用 [MIT 许可](LICENSE)，允许商用、修改和闭源集成。分发副本或重要部分时，请保留版权声明与许可全文。第三方依赖遵循各自的许可。

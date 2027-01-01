@@ -33,8 +33,6 @@ const KAMI_OPTIONS = {
   waitBeforeRequest: false,
   toastWarnings: false,
   enableGate: false,
-  enableStatusBar: false,
-  enableLauncher: false,
   cache: false as const,
 };
 
@@ -252,7 +250,7 @@ test('1. 无 UI 依赖与体积 / manifest 守卫', async () => {
   const require = createRequire(resolve('package.json'));
   const esbuild = require('esbuild') as typeof import('esbuild');
   const pkg = JSON.parse(await readFile('package.json', 'utf8'));
-  const banner = `/*! SOLVE ${pkg.version} | Copyright 2026 aforgomon41-create and SOLVE contributors | SPDX-License-Identifier: AGPL-3.0-only | Source: SOURCE_CODE.zip included in release packages | Project: https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine | See LICENSE and THIRD_PARTY_NOTICES.txt. */`;
+  const banner = `/*! SOLVE ${pkg.version} | Copyright (c) 2026-2027 aforgomon41-create and SOLVE contributors | SPDX-License-Identifier: MIT | Source: SOURCE_CODE.zip included in release packages | Project: https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine | See LICENSE and THIRD_PARTY_NOTICES.txt. */`;
   const zodStats = { locales: 0, external: 0, jsonSchema: 0 };
   const kernelBuild = await esbuild.build({
     entryPoints: ['src/kernel-entry.ts'],
@@ -566,7 +564,7 @@ test('4. 双顺序启动竞态与 upgradeToFull', async () => {
   let hookCalls = 0;
   kernelB[KERNEL_FULL_HOOK] = () => { hookCalls++; };
 
-  const fullB = installRuntime({ scope: envB.scope, native: true, debugger: { url: 'about:blank' } });
+  const fullB = installRuntime({ scope: envB.scope, native: true });
   // Repeating installRuntime must not tear down 'kami' or duplicate listeners
   const fullBAgain = installRuntime({ scope: envB.scope, native: true });
   assert.equal(fullBAgain, fullB);
@@ -740,11 +738,11 @@ test('5. ABI 握手与跨主版本 / 冲突校验', () => {
     (err: any) => err?.code === 'BLOCK_TAG_CONFLICT',
   );
   assert.throws(
-    () => kernel.openNamespace('alpha', { enableStatusBar: true, cache: false }),
+    () => kernel.openNamespace('alpha', { enableGate: true, cache: false }),
     (err: any) => err?.code === 'NAMESPACE_OPTION_CONFLICT',
   );
   assert.throws(
-    () => kernel.openNamespace('alpha', { enableLauncher: true, cache: false }),
+    () => kernel.openNamespace('alpha', { storageVersion: 4, cache: false }),
     (err: any) => err?.code === 'NAMESPACE_OPTION_CONFLICT',
   );
   void a.dispose();
@@ -838,8 +836,6 @@ test('6. scope: all-chats 与无头零干扰验证', async () => {
     waitBeforeRequest: false,
     toastWarnings: false,
     enableGate: false,
-    enableStatusBar: false,
-    enableLauncher: false,
     cache: false,
   });
   await customLease.sessions.register(makeSolveDef('custom-def'), { attach: { cache: false } });

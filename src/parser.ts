@@ -187,7 +187,7 @@ export function stripBlocks(text: string, blockTags: NamespaceBlockTags = DEFAUL
 
 /**
  * Prompt form of a message: model operation blocks are dropped; a player block becomes one line telling the model
- * what the player did in the status bar (the `narrate` of each action), or nothing when the actions were silent.
+ * what the player did (the `narrate` of each action), or nothing when the actions were silent.
  */
 export function promptText(text: string, blockTags: NamespaceBlockTags = DEFAULT_BLOCK_TAGS): string {
   return replaceBlocks(text, (mutual, body) => {
@@ -197,7 +197,7 @@ export function promptText(text: string, blockTags: NamespaceBlockTags = DEFAULT
       const actions = JSON.parse(body) as { authorInputs?: { narrate?: unknown } }[];
       notes = (Array.isArray(actions) ? actions : []).map(a => a?.authorInputs?.narrate).filter((n): n is string => typeof n === 'string' && !!n.trim()).map(n => n.trim());
     } catch { notes = []; }
-    return notes.length ? `\n\n（玩家在状态栏中：${notes.join('；')}）` : '';
+    return notes.length ? `\n\n（玩家操作：${notes.join('；')}）` : '';
   }, blockTags).trimEnd();
 }
 

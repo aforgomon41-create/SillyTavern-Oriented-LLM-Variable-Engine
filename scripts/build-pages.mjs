@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const version = pkg.version;
-const required = ['dist/auto.js', 'dist/dynamic.js', 'dist/runtime.js', 'dist/debug-inline.html', 'dist/kernel.min.js', 'dist/kernel-manifest.json', 'dist/kernel-loader.min.js'];
+const required = ['dist/dynamic.js', 'dist/runtime.js', 'dist/kernel.min.js', 'dist/kernel-manifest.json', 'dist/kernel-loader.min.js'];
 for (const file of required) {
   if (!existsSync(file)) throw new Error(`缺少构建产物 ${file}，请先执行 npm run build`);
 }
@@ -31,7 +31,7 @@ const meta = JSON.stringify({
   repository: repoUrl,
 }, null, 2) + '\n';
 
-// Exclude .map files and keep a single `latest/` tree so the published `gh-pages` branch stays well under jsDelivr's 50 MB tarball limit.
+// Exclude .map files and keep a single `latest/` tree so the published `gh-pages` tag stays well under jsDelivr's 50 MB tarball limit.
 const latestDir = `${siteDir}/latest`;
 await cp('dist', latestDir, {
   recursive: true,
@@ -78,33 +78,28 @@ const indexHtml = `<!doctype html>
 </head>
 <body>
   <h1>SOLVE 在线 Import 分发</h1>
-  <p class="meta">当前版本：<strong>${esc(version)}</strong> · Commit：<code>${esc(commit.slice(0, 7))}</code> · 许可：AGPL-3.0-only${repoUrl ? ` · <a href="${esc(repoUrl)}">对应源码</a>` : ''}</p>
+  <p class="meta">当前版本：<strong>${esc(version)}</strong> · Commit：<code>${esc(commit.slice(0, 7))}</code> · 许可：MIT${repoUrl ? ` · <a href="${esc(repoUrl)}">对应源码</a>` : ''}</p>
 
   <h2>jsDelivr 恒定最新版（推荐，无需额外开启 Pages）</h2>
-  <pre><code id="cdn-fast-auto">${esc(jsdelivrFastBase ? `import '${jsdelivrFastBase}auto.js';` : '')}</code></pre>
-  <button type="button" data-copy="cdn-fast-auto">复制 testingcf.jsdelivr.net 一行导入</button>
 
   <pre><code id="cdn-fast-dynamic">${esc(jsdelivrFastBase ? `const { install } = await import('${jsdelivrFastBase}dynamic.js');\nconst SOLVE = await install();` : '')}</code></pre>
   <button type="button" data-copy="cdn-fast-dynamic">复制 testingcf.jsdelivr.net 动态导入</button>
 
-  <p class="meta">国际主节点备用：<code>${esc(jsdelivrMainBase ? `${jsdelivrMainBase}auto.js` : '')}</code></p>
+  <p class="meta">国际主节点备用：<code>${esc(jsdelivrMainBase ? `${jsdelivrMainBase}dynamic.js` : '')}</code></p>
 
   <h2>GitHub Pages 恒定最新版（同源相对路径）</h2>
-  <pre><code id="pages-auto"></code></pre>
-  <button type="button" data-copy="pages-auto">复制 GitHub Pages 一行导入</button>
 
   <pre><code id="pages-dynamic"></code></pre>
   <button type="button" data-copy="pages-dynamic">复制 GitHub Pages 动态导入</button>
 
   <h2>SOLVE Kernel v1（无头微内核，锁主版本）</h2>
   <pre><code id="cdn-fast-kernel">${esc(jsdelivrKernelFastBase ? `const { loadSolveKernel } = await import('${jsdelivrKernelFastBase}kernel-loader.min.js');\nconst kernel = await loadSolveKernel();` : '')}</code></pre>
-  <button type="button" data-copy="cdn-fast-kernel">复制 Kernel v1 加载示例</button>
+  <button type="button" data-copy="cdn-fast-kernel">复制 Kernel v1 加载代码</button>
 
   <p class="meta">当前版本元信息：<a href="./latest/version.json"><code>./latest/version.json</code></a> · <a href="./kernel-v1/kernel-manifest.json"><code>./kernel-v1/kernel-manifest.json</code></a></p>
 
   <script>
     const base = new URL('./latest/', location.href).href;
-    document.getElementById('pages-auto').textContent = \`import '\${base}auto.js';\`;
     document.getElementById('pages-dynamic').textContent =
       \`const { install } = await import('\${base}dynamic.js');\\nconst SOLVE = await install();\`;
     for (const btn of document.querySelectorAll('[data-copy]')) {

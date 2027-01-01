@@ -1,6 +1,6 @@
-# SOLVE 0.9.0 调试与恢复 API
+# SOLVE 0.10.1 调试与恢复 API
 
-调试界面通过本文件的接口工作。所有正式状态修改仍走操作归档；读取和预演不会直接写聊天。
+作者脚本可直接调用这些接口。所有正式状态修改仍走操作归档；读取和预演不会直接写聊天。
 
 ## 读取局部变量与订阅
 
@@ -189,7 +189,6 @@ IndexedDbCache 支持容量选项、getStats()、refreshQuota()、pruneSnapshots
 
 `exportDebugReport({includeState,includeText})` 返回本地可导出的对象，默认不附完整状态与正文；历史动作及 Patch 仍可能含角色变量值。界面应说明导出内容，让用户自行决定是否分享，不自动上传。
 
-调试面板已接入上述接口。`SOLVE.openDebugger()` 打开旧版调试工作台、`SOLVE.closeDebugger()` 关闭；页面入口在左下角魔法棒菜单（SOLVE 设置 / 调试 / 结构制作），不再显示右下角浮动按钮。SessionManager 状态额外包含当前 chatId，供界面隔离不同聊天的只读结果。0.9 开发版已增加 author、compileAuthorDefinition、compose、registerWorldInfo/readWorldInfo、条件指南和Facet生命周期，见 [authoring.md](authoring.md)；指南正文热更新、关键词触发和复杂查询仍待推进。世界书固定声明坏掉或原包缺失时，sessions.inspectArchive() 仍可只读检查合法 Patch 事实。
 
 dev.5 的 getStatus().facetHooksPending 表示保存后回调队列的未完成数量，与正常保存 busy 分开。高级集成可 await controller.runtime.settledHooks() 等待当前及连带回调结束，并通过 runtime.getHookErrors() 读取最近最多100条回调失败；控制器日志记为 FACET_HOOK_FAILED。回调内部不能等待自身队列结束。通知失败不改变已确认保存结果，期间新状态会使旧基线上的回调操作被拒绝。
 
@@ -199,8 +198,4 @@ dev.5 的 getStatus().facetHooksPending 表示保存后回调队列的未完成�
 
 保护覆盖安装了当前共享运行时、经酒馆标准 `/api/chats/save` 发出的请求，包括原生 gzip 压缩。未加载运行时的页面、其他浏览器、直接修改服务器文件和第三方另设保存入口不共享这把浏览器锁，不能承诺跨这些入口的原子保存。这里的“锁”指同源标签页按顺序保存，避免两页同时覆盖同一聊天。
 
-0.8.0 新增 `dynamic.js` 与 `embedded.js`。它们返回一个脚本作用域的 SOLVE 接口，支持 `register()`、`controller`、`sessions`、`openDebugger()`、`closeDebugger()` 和引擎工具。脚本关闭时自动 `dispose()` 注销自己的定义；也可主动调用。原生页面上的 `SOLVE.distribution()` 返回是否有原生载体以及当前脚本提供者列表，只用于检查。接入示例及版本、拦截边界见 [distributions.md](distributions.md)。
-
-## 官方结构相关接口（claude/dev）
-
-`setSettings`、`getSettings`、`getComputed`、`getDisplay`、`getMigration` 与全局 `SOLVE.bgm` 的说明见 [官方数据结构 11.4](official-structure.md#114-新增的控制器与全局接口)。
+动态和内嵌脚本均通过自己的租约注册定义。使用 register()、registerWorldInfo()、controller 和 sessions，脚本退出时调用 dispose()。预演、历史检查、诊断报告和失败恢复保留在控制器上，无需界面。

@@ -1,27 +1,13 @@
-# 授权与版本说明
+# SOLVE 授权说明
 
-## 当前许可
+自 0.10.1 起，本项目自行编写的代码和文档采用 [MIT 许可](../LICENSE)。你可以修改、商用、再分发，也可以把它集成到闭源项目中。MIT 不要求公开你的源码或让其他代码采用相同许可。
 
-SOLVE 从 0.7.1 起采用 **AGPL-3.0-only**（GNU Affero General Public License 第 3 版，仅此版本）。完整正文见根目录 LICENSE；版权和历史说明见 NOTICE。未另行声明的本项目源码及项目文档适用该许可；第三方内容保留各自许可。
+复制本项目或其中的重要部分时，请保留版权声明和完整许可文本。分发安装包或托管内核时，建议一起保留 `LICENSE`、`NOTICE` 和 `THIRD_PARTY_NOTICES.txt`。如果把脚本合并到其他文件里，也要随副本提供相应声明。
 
-采用这一协议是为了让本项目的修改与衍生版本持续开放。可以商用；分发受覆盖的修改版需遵守 AGPL 的源码和相同许可要求。支持网络交互的修改版还需向交互用户显著提供免费取得该版本对应源码的机会。仅在同一目录聚合独立程序、普通用户数据、单纯使用程序，不等于自动对这些内容重新授权。准确条件以协议正文为准。
+第三方依赖按各自的许可分发，具体文本见构建生成的 `THIRD_PARTY_NOTICES.txt`。SillyTavern、角色卡、预设和用户数据的授权由各自的权利人决定。
 
-## 对应源码
+正式版提供源码包，便于查阅和复现构建。[交付指南](release-guide.md)说明了打包和校验方法。
 
-每个发布标签包含该版本源码、package-lock.json、构建脚本及安装说明。使用 Node.js 22 或更新版本，执行 `npm ci`、`npm run build` 可构建浏览器分发包；`npm run check` 执行现有验证。依赖的精确版本与获取位置由锁文件记录，浏览器包的 source map 包含参与构建的源码，THIRD_PARTY_NOTICES.txt 保留依赖许可。
+## 已发布版本
 
-分发包的 SOURCE_CODE.md 和面板页脚给出对应版本的源码入口。维护修改版时，应同步修改源码链接、版本号和构建信息，向用户提供实际运行版本的对应源码，包括适用的依赖修改和构建/安装资料；不能只提供上游项目链接来代替自己修改的源码。
-
-## 远程加载无头微内核（Kernel v1）
-
-第三方脚本或预设通过 `dist/kernel.min.js`（如 jsDelivr `@gh-pages/kernel-v1/` 或自托管目录）远程加载 SOLVE Kernel v1 时，须保留构建产物顶部的 AGPL-3.0-only banner 与同目录的 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.txt` 及 `SOURCE_CODE.md`，并在发布渠道提供对应版本的完整源码（如发布包内 `SOURCE_CODE.zip` 或对应仓库标签）。`npm run build:pages` 已在 `_site/kernel-v1/` 中自动携带上述合规文件。
-
-## 历史版本
-
-0.7.0 已以 Apache-2.0 公开发布。已授出的许可继续有效；本次变更不会追溯撤销此前获得的权利，也不会重写 v0.7.0 标签或替换它的安装包。当前 0.7.1 与后续本项目更新采用其各自明确声明的许可。
-
-## 官方资料
-
-- GNU AGPL 第 3 版：https://www.gnu.org/licenses/agpl-3.0.html
-- GNU 关于网络修改版源码的说明：https://www.gnu.org/licenses/gpl-faq.en.html#UnreleasedModsAGPL
-- SPDX 的仅第 3 版标识：https://spdx.org/licenses/AGPL-3.0-only.html
+此前发布的版本仍按各自附带的许可使用。0.7.0 的许可为 Apache-2.0，0.7.1 至 0.9.0 的许可为 AGPL-3.0-only。已有标签、安装包和已授出的权利保持不变。

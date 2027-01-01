@@ -49,10 +49,10 @@ export class SolveSessionManager {
   private listeners = new Set<() => void>();
   private phase: 'idle' | 'loading' | 'ready' | 'unbound' | 'error' | 'choose' | 'off' = 'idle';
   /**
-   * Ask before binding a chat that has no SOLVE archive yet (the page's 选择数据结构 dialog). Off by default: scripts and
-   * tests that register a definition for a character get it bound at once, as before.
+   * Optional gate before binding a chat that has no SOLVE archive yet. Off by default: scripts and tests that register
+   * a definition for a character get it bound at once. A caller may bind automatically (auto), or keep new chats off.
    */
-  private gate?: { auto?: () => string | undefined };
+  private gate?: { auto?: () => string | undefined; skip?: boolean };
   /** Per chat: the structure the player picked (a candidate key), for chats that have no archive yet. */
   private chosen = new Map<string, string>();
   private reason = '等待作者定义';
@@ -77,23 +77,23 @@ export class SolveSessionManager {
     return { chatId, phase: this.phase, reason: this.reason, registered: [...this.registrations.values(), ...this.worldRegistrations.values()].map(r => ({ id: r.definition.id, version: r.definition.version, fingerprint: r.definition.fingerprint, characters: [...r.characters] })), controller: ctrlStatus,
       ...(this.phase === 'choose' || this.phase === 'off' ? { candidates: this.candidates() } : {}) };
   }
-  /** Ask before binding chats without an archive. `auto` may name a candidate to bind without asking (设置 › 直接使用). */
-  setGate(gate: { auto?: () => string | undefined } | undefined): void {
+  /** Configure optional binding of chats without an archive. `auto` names a candidate to bind at once; `skip` leaves them off. */
+  setGate(gate: { auto?: () => string | undefined; skip?: boolean } | undefined): void {
     if (!this.enableGate) return;
     this.gate = gate; this.start(); void this.reconcile();
   }
   /**
    * What the current chat can be bound to: the card's own structures first (a character script or its world book),
-   * then the page's catalog (the official structure). One entry per definition.
+   * then globally registered custom structures. One entry per definition.
    */
   candidates(): { key: string; id: string; label: string; version: string; fingerprint: string; own: boolean }[] {
     let avatar: string | undefined;
     try { const ctx = this.context(); avatar = (ctx.characters as Record<string, any>)[String(ctx.characterId)]?.avatar; } catch { return []; }
     const all: [string, Registration][] = [...[...this.registrations].map(([k, r]) => ['r:' + k, r] as [string, Registration]), ...[...this.worldRegistrations].map(([k, r]) => ['w:' + k, r] as [string, Registration])];
     const own = all.filter(([, r]) => avatar && r.characters.includes(avatar)).sort((a, b) => b[1].priority - a[1].priority);
-    const catalog = all.filter(([, r]) => r.owner === 'catalog');
+    const global = all.filter(([, r]) => r.characters.length === 0).sort((a, b) => b[1].priority - a[1].priority);
     const seen = new Set<string>(), out: ReturnType<SolveSessionManager['candidates']> = [];
-    for (const [key, r] of [...own, ...catalog]) {
+    for (const [key, r] of [...own, ...global]) {
       const id = r.definition.fingerprint + ('selection' in r ? ':' + canonical((r as WorldRegistration).selection) : '');
       if (seen.has(id)) continue; seen.add(id);
       out.push({ key, id: r.definition.id, label: (r.definition as { label?: string }).label ?? r.definition.id, version: r.definition.version, fingerprint: r.definition.fingerprint, own: own.some(([k]) => k === key) });
@@ -112,7 +112,7 @@ export class SolveSessionManager {
     if (!this.active) fail(this.phase === 'error' ? 'BIND_FAILED' : 'STATE_NOT_READY', this.reason);
     return this.active;
   }
-  /** 这个聊天不用 SOLVE: remembered in the chat (asked again only from the floating button). */
+  /** 这个聊天不用 SOLVE: remembered in the chat until explicitly re-enabled. */
   async turnOff(): Promise<void> {
     if (!this.enableGate) fail('GATE_DISABLED', `命名空间 ${this.namespace} 未启用数据结构选择门禁`);
     const ctx = this.context();
@@ -182,14 +182,12 @@ export class SolveSessionManager {
       if (fingerprint) {
         registration = [...this.registrations.values()].filter(r => r.definition.fingerprint === fingerprint).sort((a, b) => b.priority - a.priority)[0];
         if (!registration && !ctx.chatMetadata[key]?.authoring) {
-          // Started under another version (e.g. an older official structure): the definition bound to this character
-          // may take it over, but only if the whole history replays identically under it (checked in the controller).
+          // Started under another version: the definition bound to this character may take it over, but only if the
+          // whole history replays identically under it (checked in the controller).
           let candidates = [...this.registrations.values()].filter(r => avatar && r.characters.includes(avatar)).sort((a, b) => b.priority - a.priority);
           if (!candidates.length && this.scope === 'all-chats') {
-            candidates = [...this.registrations.values()].filter(r => r.characters.length === 0 && r.owner !== 'catalog').sort((a, b) => b.priority - a.priority);
+            candidates = [...this.registrations.values()].filter(r => r.characters.length === 0).sort((a, b) => b.priority - a.priority);
           }
-          // No card binding (SOLVE loaded globally): the page's catalog may take it over the same way.
-          if (!candidates.length) candidates = [...this.registrations.values()].filter(r => r.owner === 'catalog');
           const top = candidates.filter(r => r.priority === candidates[0]?.priority);
           const refused = top[0] && this.adoptRefused.get(`${ctx.chatId}|${avatar}|${fingerprint}|${top[0].definition.fingerprint}`);
           if (refused) { this.detachActive(); this.phase = 'error'; this.reason = refused; this.notify(); return Promise.resolve(); }
@@ -202,7 +200,7 @@ export class SolveSessionManager {
         }
       }
       else if (this.gate) {
-        // A chat without an archive: bound only to what the player picked (or the 直接使用 default).
+        // A chat without an archive: use an explicit choice or a matching automatic binding.
         let pickedKey = this.chosen.get(ctx.chatId);
         if (!pickedKey && !ctx.chatMetadata[this.offKey]) {
           const auto = this.gate.auto?.();
@@ -211,8 +209,9 @@ export class SolveSessionManager {
         const picked = pickedKey?.startsWith('w:') ? this.worldRegistrations.get(pickedKey.slice(2)) : pickedKey ? this.registrations.get(pickedKey.slice(2)) : undefined;
         if (!picked) {
           this.detachActive();
-          this.phase = ctx.chatMetadata[this.offKey] ? 'off' : 'choose';
-          this.reason = ctx.chatMetadata[this.offKey] ? '这个聊天选了不用 SOLVE' : '这个聊天还没有选择数据结构';
+          const off = Boolean(ctx.chatMetadata[this.offKey]);
+          this.phase = off || this.gate.skip ? 'off' : 'choose';
+          this.reason = off ? '这个聊天选了不用 SOLVE' : this.gate.skip ? '设置里选了新聊天不使用 SOLVE' : '这个聊天还没有选择数据结构';
           this.notify(); return Promise.resolve();
         }
         if (pickedKey!.startsWith('w:')) worldRegistration = picked as WorldRegistration; else registration = picked;
@@ -221,7 +220,7 @@ export class SolveSessionManager {
         const allRegs = [...this.registrations.values(), ...this.worldRegistrations.values()];
         const candidates = allRegs.filter(r =>
           (avatar && r.characters.includes(avatar))
-          || (this.scope === 'all-chats' && r.characters.length === 0 && r.owner !== 'catalog'),
+          || (this.scope === 'all-chats' && r.characters.length === 0),
         ).sort((a, b) => b.priority - a.priority);
         const matches = candidates.filter(r => r.priority === candidates[0]?.priority);
         if (new Set(matches.map(r => r.definition.fingerprint + ('selection' in r ? ':world:' + canonical(r.selection) : ':definition'))).size > 1)

@@ -1,12 +1,12 @@
 # 文档目录
 
-当前版本为 0.9.0。接手开发先读协作指南和当前状态，编写角色定义从作者接入开始。
+当前正式版为 0.10.1。接手开发先读协作指南和当前状态，编写角色定义从作者接入开始。
 
 ## 接手项目
 
 | 文档 | 用途 |
 | --- | --- |
-| [协作指南](../CONTRIBUTING.md) | 安装、Agent 固定分支、提交、合并和检查 |
+| [协作指南](../CONTRIBUTING.md) | 安装、主分支协作、提交和检查 |
 | [当前实施状态](implementation-status.md) | 已完成能力、验证范围和下一步任务 |
 | [作者接入](authoring.md) | 内联定义、多文件、世界书、Facet 与条件指南 |
 | [调试与恢复 API](debug-api.md) | 状态查询、操作、历史恢复和诊断接口 |
@@ -20,8 +20,8 @@
 | [后端设计](backend-design.md) | 编译、执行、历史、保存与宿主接入 |
 | [Kernel v1 需求与架构规范](kernel-v1-requirements.md) | 无头微内核拆分、多命名空间 ABI、并发红线与 Loader 策略 |
 | [存储格式](storage-format.md) | 聊天文件、楼层变量、修订和校验数据 |
-| [前端设计](frontend-design.md) | 已确认的视觉规则、布局和交互 |
-| [官方数据结构](official-structure.md) | 面向玩家的官方变量结构草案、渲染标准与所需引擎能力 |
+| [前端设计](frontend-design.md) | 保留的宿主交互和改版边界 |
+| [内核与接入边界](kernel-components.md) | 内核加载、绑定与存档兼容 |
 | [开发规划](development-plan.md) | 阶段目标与规划背景 |
 | [许可说明](licensing.md) | 当前授权及历史许可记录 |
 

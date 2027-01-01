@@ -1,5 +1,7 @@
 # SOLVE Kernel v1 需求与架构规范
 
+> 这份文档记录早期设计。当前内核、宿主入口及升级限制见[组件与升级说明](kernel-components.md)。
+
 更新日期：2026-12-19 | 适用基线：`0.9.0-preview.1`（`main` @ `7b39ce5`） | 许可：`AGPL-3.0-only`（分发与合规说明见第 6.2 节）
 
 本文档定义将 SOLVE 拆分为「无头微内核（`SOLVE Kernel`）」与「上层载体 / 状态栏 / 调试台 / 外部功能」的需求、ABI 契约、精确改造位点、并发红线与验收清单，供在独立任务分支中按 [协作指南](../CONTRIBUTING.md) 推进实施。
@@ -294,7 +296,7 @@ Kernel v1 改为按主版本 ABI 握手：
 3. **主备 CDN 与主版本锁定**：默认走 `testingcf.jsdelivr.net` 的锁主版本地址（如 `@gh-pages/kernel-v1/` 或 `@kernel-v1` tag），失败后回退 `cdn.jsdelivr.net` / GitHub Pages。
 4. **完整性校验**：使用 `crypto.subtle.digest('SHA-256', ...)` 核对 `kernel-manifest.json` 中的 `sha256`；校验失败丢弃并切换备用源。
 5. **离线秒开**：校验通过的源码存入独立 IndexedDB（如 `solve-kernel-loader-cache`）；下次启动优先从缓存经 Blob URL `import()` 秒开，后台静默检查更新并预缓存下次刷新生效（运行时不热替换已加载内核）。
-6. **开源许可与合规**：本仓库采用 **`AGPL-3.0-only`**。对外通过预设远程加载 `kernel.min.js` 时，须保留构建 banner 与 `THIRD_PARTY_NOTICES.txt`；建议同步在 `LICENSE` / `NOTICE` / [许可说明](licensing.md) 中补充远程加载与对应源码（`SOURCE_CODE.zip` / 仓库 tag）的指引说明。
+6. **许可与分发**：当前项目使用 MIT 许可。分发时保留版权和许可全文、第三方声明，详见[许可说明](licensing.md)。
 
 ---
 

@@ -1,7 +1,7 @@
 import { DEFAULT_BLOCK_TAGS, type NamespaceBlockTags } from '../parser.js';
 
 /**
- * 独立操作模型: how SOLVE asks a model for the operations of a reply, from ⚙ 设置 › 变量更新 (this browser).
+ * 独立操作模型: how SOLVE asks a model for the operations of a reply, using saved connection settings.
  *   · 与当前连接相同 — the tavern's current connection (generateRaw)
  *   · 酒馆连接配置 — a saved connection profile (ConnectionManagerRequestService)
  *   · 自定义 API — any OpenAI-compatible endpoint, sent through the tavern's server (most relays refuse cross-origin
@@ -63,7 +63,7 @@ function viaTavern(scope: any, api: OperatorPrefs['api']) {
       }
       const out = json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text;
       if (typeof out !== 'string') throw new Error('操作模型没有返回文字');
-      if (json?.choices?.[0]?.finish_reason === 'length') throw Object.assign(new Error(`操作模型的输出到 ${api.maxTokens} token 上限被截断了，请在 ⚙ 设置 › 变量更新 调大「最大回复长度」`), { code: 'OPERATOR_TRUNCATED' });
+      if (json?.choices?.[0]?.finish_reason === 'length') throw Object.assign(new Error(`操作模型的输出到 ${api.maxTokens} token 上限被截断了，请在 操作模型配置 调大「最大回复长度」`), { code: 'OPERATOR_TRUNCATED' });
       return out;
     },
     async models(): Promise<string[]> {
@@ -89,7 +89,7 @@ export function operatorRequest(scope: any, prefs = readOperatorPrefs(scope), bl
     };
   }
   if (prefs.source === 'custom') {
-    if (!prefs.api.url || !prefs.api.model) return async () => { throw new Error('自定义 API 还没填地址或模型名称（⚙ 设置 › 变量更新）'); };
+    if (!prefs.api.url || !prefs.api.model) return async () => { throw new Error('自定义 API 还没填地址或模型名称'); };
     const api = viaTavern(scope, prefs.api);
     return (prompt, signal) => api.chat([{ role: 'system', content: system }, { role: 'user', content: prompt }], signal);
   }

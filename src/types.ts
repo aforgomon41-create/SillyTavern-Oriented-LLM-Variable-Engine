@@ -74,8 +74,6 @@ export type ProjectionRule =
   | { kind: 'neighborhood'; collection: string; current: string; parent?: string; links?: string; keep: string[] }
   /** Root entities referenced from `from` (record keys or ref values, after earlier rules) stay whole; the rest keep only `keep`. */
   | { kind: 'referenced'; collection: string; from: string[]; keep: string[] };
-export interface BgmTrack { id: string; url: string; title?: string; moods: string[] }
-export interface BgmSpec { library?: BgmTrack[]; mood?: string; location?: string; places?: string; field?: string; parent?: string }
 export interface DisplaySpec { labels?: Record<string, string>; spoiler?: Record<string, 'public' | 'spoiler' | 'hidden'>; as?: Record<string, string>;
   fields?: Record<string, Json>; layout?: Json; render?: boolean | Json; [key: string]: Json | undefined }
 export interface Definition {
@@ -113,8 +111,6 @@ export interface Definition {
   projection?: ProjectionRule[];
   /** Labels for exclusive module groups, used by migration instructions. */
   groups?: Record<string, { label?: string; migrate?: boolean }>;
-  /** Background music selection; presentation only, excluded from the fingerprint. */
-  bgm?: BgmSpec;
   /**
    * Entity-keyed records (`path`, e.g. characters.*.items) where a target whose `flag` field is true may sit under
    * one record only. Adding it to a new holder takes it from the old one; two new holders at once are rejected.
