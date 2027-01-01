@@ -7,6 +7,8 @@ const { version } = JSON.parse(await readFile('package.json', 'utf8')), director
 const manifest = JSON.parse(await readFile(directory + '/release.json', 'utf8'));
 const hash = data => createHash('sha256').update(data).digest('hex');
 assert.equal(manifest.version, version); assert.equal(manifest.license, 'AGPL-3.0-only');
+assert.equal(manifest.channel, version.includes('-') ? 'preview' : 'release');
+assert.ok(manifest.artifacts.some(item => item.file === 'SOLVE-kernel-' + version + '.zip'));
 const source = await readFile(directory + '/' + manifest.sourceArchive); assert.equal(hash(source), manifest.sourceSha256);
 const sourceEntries = readZip(source), sourceRoot = `SOLVE-source-${version}/`;
 for (const path of ['CONTRIBUTING.md', 'docs/README.md', '.github/pull_request_template.md']) assert.ok(sourceEntries.has(sourceRoot + path), path);
@@ -20,10 +22,18 @@ for (const item of manifest.artifacts) {
   const buffer = await readFile(directory + '/' + item.file); assert.equal(buffer.length, item.bytes); assert.equal(hash(buffer), item.sha256);
   const entries = readZip(buffer); assert.deepEqual(createZip(entries), buffer, 'Archive must be deterministic');
   if (item.file.includes('-source-')) continue;
-  const root = item.file.includes('-embedded-') ? '' : 'solve/';
+  const root = item.file.includes('-kernel-') ? 'kernel-v1/' : item.file.includes('-embedded-') ? '' : 'solve/';
   assert.deepEqual(entries.get(root + 'SOURCE_CODE.zip'), source);
   for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt', 'INSTALL.md', 'SOURCE_CODE.md']) assert.ok(entries.has(root + name), name);
-  if (!root) {
+  if (root === 'kernel-v1/') {
+    const kernel = entries.get(root + 'kernel.min.js');
+    const meta = JSON.parse(entries.get(root + 'kernel-manifest.json'));
+    assert.equal(meta.version, version); assert.equal(meta.abiVersion, 1);
+    assert.equal(meta.url, 'kernel.min.js'); assert.equal(meta.bytes, kernel.length); assert.equal(meta.sha256, hash(kernel));
+    assert.deepEqual(kernel, await readFile('dist/kernel.min.js'));
+    assert.deepEqual(entries.get(root + 'kernel-loader.min.js'), await readFile('dist/kernel-loader.min.js'));
+    assert.deepEqual([...entries.keys()].filter(key => key.endsWith('.js')).sort(), ['kernel-v1/kernel-loader.min.js', 'kernel-v1/kernel.min.js']);
+  } else if (!root) {
     const script = JSON.parse(entries.get('tavern-helper-script.json').toString('utf8'));
     assert.ok(script.content.startsWith(entries.get('embedded.js').toString('utf8')));
     assert.match(script.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
@@ -57,4 +67,4 @@ for (const item of manifest.artifacts) {
     for (const source of map.sourcesContent ?? []) assert.equal(source?.includes('\r\n') ?? false, false, 'Noncanonical source-map line endings in ' + name);
   }
 }
-console.log('发布包验证通过：版本、三载体、源码一致性、CRC、校验和、确定性和本机测试隔离。');
+console.log('发布包验证通过：版本、独立内核、三载体、源码一致性、CRC、校验和、确定性和本机测试隔离。');

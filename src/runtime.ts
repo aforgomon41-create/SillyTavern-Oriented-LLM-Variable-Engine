@@ -1,5 +1,5 @@
 import { applyAction, buildCommit, headKey, restore } from './history.js';
-import { EntityGraph } from './entities.js';
+import { EntityLocator } from './entities.js';
 import { at, assertJson, canonical, clone, fail, hash } from './json.js';
 import { SolveCore } from './engine.js';
 import type { Action, Archive, ArchiveAdapter, Binding, Commit, LogicalState, SaveDraft } from './types.js';
@@ -7,6 +7,10 @@ import { notifyCommitted } from './facets.js';
 import { PerformanceTrace, measure } from './performance.js';
 import { VerifiedHistory } from './verified-history.js';
 import type { FacetDispatch } from './facets.js';
+import { RuntimeIndexes, type EntityHistoryEntry, type FieldHistoryEntry, type HistoryQueryOptions } from './history-index.js';
+import { hasAt, parseReadPath } from './read-index.js';
+
+export type { EntityHistoryEntry, FieldHistoryEntry, HistoryIndexStats, HistoryQueryOptions, RuntimeIndexes } from './history-index.js';
 
 export class SolveRuntime {
   private queue: Promise<unknown> = Promise.resolve();
@@ -18,6 +22,8 @@ export class SolveRuntime {
   private hookQueue: Promise<void> = Promise.resolve();
   private hookErrors: string[] = [];
   private hookQueued = 0;
+  private revision = 0;
+  private historyIndexes?: RuntimeIndexes;
   constructor(public readonly core: SolveCore, private currentArchive: Archive, headId: string, private adapter: ArchiveAdapter,
     private restoreState: typeof restore | undefined = undefined, private facetDispatch: FacetDispatch = {}, readonly performance = new PerformanceTrace(),
     readonly history = new VerifiedHistory({}, performance)) {
@@ -28,12 +34,65 @@ export class SolveRuntime {
   get archive(): Archive { return clone(this.currentArchive); }
   headFor(binding: Pick<Binding, 'messageId' | 'swipeId'>): string | undefined { return this.currentArchive.heads[headKey(binding)]; }
   get commitCount(): number { return Object.keys(this.currentArchive.commits).length; }
-  private readIndex?: EntityGraph;
-  getValue(path: string) {
+  private readIndex?: EntityLocator;
+  private requireState(): LogicalState {
     if (!this.currentState) fail('STATE_NOT_READY', 'SOLVE 状态尚未恢复');
-    if (this.readIndex?.state !== this.currentState) this.readIndex = new EntityGraph(this.core.definition, this.currentState);
-    return clone(at(this.currentState.data, this.readIndex.resolve(path)));
+    return this.currentState;
   }
+  private setState(state: LogicalState | undefined): void {
+    this.currentState = state; this.readIndex = undefined; this.revision++;
+  }
+  /** Resolves a read path. Plain paths and JSON Pointers never construct an entity index; @entity uses a lazy lightweight locator. */
+  private readParts(state: LogicalState, path: string): string[] {
+    const parsed = parseReadPath(path);
+    if (parsed.kind === 'value') return parsed.parts;
+    if (this.readIndex?.state !== state) this.readIndex = new EntityLocator(this.core.definition, state);
+    return this.readIndex.resolve(parsed.path);
+  }
+  getValue(path: string): any {
+    const state = this.requireState();
+    return clone(at(state.data, this.readParts(state, path)));
+  }
+  /** Batch read in input order. Every returned value is a detached copy, exactly like getValue. */
+  getValues(paths: string[]): any[] {
+    if (!Array.isArray(paths)) fail('INVALID_ARGUMENT', 'paths 必须是路径数组');
+    const state = this.requireState();
+    return paths.map(path => clone(at(state.data, this.readParts(state, path))));
+  }
+  /** Own keys of the object/array at path (array indices as strings); primitives have no keys. */
+  getKeys(path: string): string[] {
+    const state = this.requireState(), value = at(state.data, this.readParts(state, path));
+    if (Array.isArray(value)) return value.map((_, index) => String(index));
+    if (value && typeof value === 'object') return Object.keys(value);
+    return [];
+  }
+  /** Array length, string length, or own-key count of an object; other values have size 0. */
+  getSize(path: string): number {
+    const state = this.requireState(), value = at(state.data, this.readParts(state, path));
+    if (Array.isArray(value) || typeof value === 'string') return value.length;
+    if (value && typeof value === 'object') return Object.keys(value).length;
+    return 0;
+  }
+  /** Detached array slice or string slice with the usual negative-index behavior. */
+  getSlice(path: string, start?: number, end?: number): any {
+    const state = this.requireState(), value = at(state.data, this.readParts(state, path));
+    if (Array.isArray(value)) return clone(value.slice(start, end));
+    if (typeof value === 'string') return value.slice(start, end);
+    fail('INVALID_TARGET', '只能截取数组或字符串', path);
+  }
+  /** Existence read: false for a missing path under an existing parent; never throws for a missing leaf. */
+  has(path: string): boolean {
+    const state = this.requireState();
+    return hasAt(state.data, this.readParts(state, path));
+  }
+  /** Strictly increases whenever the state observed by reads is replaced or invalidated. */
+  getRevision(): number { return this.revision; }
+  /** Lazily built field/entity history indexes. */
+  get indexes(): RuntimeIndexes {
+    return this.historyIndexes ??= new RuntimeIndexes(this.core.definition, () => this.currentArchive, () => this.currentHead);
+  }
+  getFieldHistory(path: string, options: HistoryQueryOptions = {}): FieldHistoryEntry[] { return this.indexes.field(path, options); }
+  getEntityHistory(id: string, options: HistoryQueryOptions = {}): EntityHistoryEntry[] { return this.indexes.entity(id, options); }
   get headId(): string { return this.currentHead; }
   get busy(): boolean { return this.queued > 0; }
   get pendingCount(): number { return this.pending.size; }
@@ -52,16 +111,16 @@ export class SolveRuntime {
     const epoch = this.epoch, head = this.currentHead;
     const state = await (this.restoreState ? this.restoreState(this.currentArchive, head) : VerifiedHistory.recover(this.history, this.currentArchive, head));
     if (epoch !== this.epoch || head !== this.currentHead) fail('STALE_ACTION', '恢复期间选中历史已改变');
-    this.currentState = state;
+    this.setState(state);
   }
   async select(headId: string, stillSelected?: () => boolean): Promise<void> {
     const epoch = ++this.epoch;
     const state = await (this.restoreState ? this.restoreState(this.currentArchive, headId) : VerifiedHistory.recover(this.history, this.currentArchive, headId));
     if (epoch !== this.epoch) fail('STALE_SELECTION', '选中历史已经改变');
     if (stillSelected && !stillSelected()) return;
-    this.currentHead = headId; this.currentState = state;
+    this.currentHead = headId; this.setState(state);
   }
-  invalidate(clearHistory = true): void { this.epoch++; this.currentState = undefined; this.readIndex = undefined; if (clearHistory) this.history.clear(); }
+  invalidate(clearHistory = true): void { this.epoch++; this.setState(undefined); if (clearHistory) this.history.clear(); }
   submit(action: Action, binding: Binding, text: string, options: { expectedHead?: string; sourceText?: string } = {}): Promise<Commit> {
     const epoch = this.epoch;
     const expectedHead = options.expectedHead, sourceText = options.sourceText;
@@ -132,7 +191,7 @@ export class SolveRuntime {
       const confirmedState = await measure(this.performance, 'runtime.confirm', () => VerifiedHistory.recover(this.history, draft!.archive, draft!.commit.id));
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存恢复期间选中历史已改变');
       this.currentArchive = draft.archive; this.currentHead = draft.commit.id;
-      this.currentState = confirmedState;
+      this.setState(confirmedState);
       this.pending.delete(key);
       if (this.core.definition.facets?.some(facet => facet.runtimeHooks?.onStateCommitted)) committed = { commit: clone(draft.commit), state: clone(confirmedState) };
       return clone(draft.commit);
@@ -175,7 +234,7 @@ export class SolveRuntime {
       await this.adapter.save(clone(draft));
       await this.adapter.assertCurrent(draft.binding);
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存确认期间历史已改变');
-      this.currentArchive = draft.archive; this.currentHead = draft.commit.id; this.currentState = state; this.pending.delete(key);
+      this.currentArchive = draft.archive; this.currentHead = draft.commit.id; this.setState(state); this.pending.delete(key);
       return clone(draft.commit);
     });
     this.queue = task.catch(() => undefined); return task.finally(() => { this.queued--; });

@@ -160,8 +160,10 @@ test('正式控制器的保存、确认和缓存共用认证，状态读取不�
   const { controller: c } = await setup({ cache });
   try {
     await c.submit({ $inc: { '@alice.hp': -1 } });
+    await c.flushCache();
     const before = c.getVerificationStats();
     await c.submit({ $inc: { '@alice.hp': -1 } });
+    await c.flushCache();
     const after = c.getVerificationStats();
     assert.equal(after.fullRestores, before.fullRestores);
     assert.equal(after.verifiedCommits - before.verifiedCommits, 1);

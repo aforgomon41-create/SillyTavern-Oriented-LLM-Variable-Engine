@@ -1,6 +1,26 @@
-# SOLVE 0.9.0-preview.2 调试与恢复 API
+# SOLVE 0.9.0 调试与恢复 API
 
 调试界面通过本文件的接口工作。所有正式状态修改仍走操作归档；读取和预演不会直接写聊天。
+
+## 读取局部变量与订阅
+
+绑定完成后，直接从控制器读取当前已确认的状态。操作失败时，未保存的草稿不会提前显示为正式结果。
+
+~~~js
+const [hp, name] = controller.getValues(['@alice.hp', '/characters/alice/name']);
+const ids = controller.getKeys('characters');
+const count = controller.getSize('events');
+const recent = controller.getSlice('events', -10);
+const exists = controller.has('characters.alice.hp');
+const stop = controller.subscribePath('characters.alice.hp', (next, old) => renderHp(next));
+// 组件卸载时调用 stop()
+~~~
+
+普通点号路径和以 / 开头的 JSON Pointer 直接读目标字段。只有 @ 实体路径需要定位实体。返回的对象与数组是独立副本。getValues 按参数顺序返回，缺字段时沿用 getValue 的报错行为。has 检查字段存在性，未知实体和非法路径仍会报错。getSlice 适用于数组或字符串。getRevision() 只用于比较同一控制器前后是否换过状态，不能作存档编号。
+
+subscribePath 只在值变化时回调，初始值请直接读取。字段或实体不存在时，回调中对应的值为 undefined。合并提交只通知最终值。订阅整个大对象仍会比较其内容，优先订阅具体字段。
+
+getFieldHistory('characters.alice.hp') 和 getEntityHistory('alice') 按当前分支从早到晚列出变化。第二个参数可传 { commitId, order: 'desc' }。字段查询跟踪固定位置，跟踪实体移动用实体查询。查询首次使用时重放该分支的变更，并缓存近期查询。要检查全部同楼修订和其他分支，使用 getHistory()。
 
 ## 联合写入多个命名空间
 
@@ -159,7 +179,7 @@ await controller.replayFrom(12, {
 
 浏览器缓存失败不会改变正式聊天的权威地位，但未保存草稿可能无法跨刷新保留。放弃操作若无法清理本地缓存会返回错误，不能显示为已成功放弃。
 
-dev.3 的 IndexedDbCache 支持容量选项、getStats()、pruneSnapshots() 和 clearSnapshots()，默认 64 份/32 MiB/每会话4份。容量清理不淘汰 pending；clear() 则明确清空快照和草稿。升级后刷新旧构建标签页。参数、估算字节与配额失败边界见 [performance.md](performance.md)。
+IndexedDbCache 支持容量选项、getStats()、refreshQuota()、pruneSnapshots() 和 clearSnapshots()。每个命名空间默认最多 4096 份、256 MiB，单会话软上限 64 MiB。容量清理保留草稿，clear() 会清空快照和草稿。参数、估算字节与配额失败边界见 [performance.md](performance.md)。
 
 ## 上下文、日志与导出
 

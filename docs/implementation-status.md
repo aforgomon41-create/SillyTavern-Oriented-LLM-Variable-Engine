@@ -1,6 +1,8 @@
 # SOLVE 当前实施状态
 
-更新日期为 2026-12-30，当前版本为 **0.9.0-preview.2**（预发布），上一个公开预览版为 0.9.0-preview.1，实际发布列表以仓库 Releases 为准。协作接手和提交步骤见贡献指南。[协作指南](../CONTRIBUTING.md)
+更新日期为 2027-01-01，当前版本为 **0.9.0**（正式版），上一个公开预览版为 0.9.0-preview.2，实际发布列表以仓库 Releases 为准。协作接手和提交步骤见贡献指南。[协作指南](../CONTRIBUTING.md)
+
+本版以 Kernel v1 为主要接入方式，提供独立内核包，完整载体继续兼容。新增局部读取、按字段订阅、变化查询、同候选合并保存和可选格式 4。见[组件清单](kernel-components.md)和[性能实测](performance.md)。
 
 ## 当前能力
 
@@ -56,4 +58,4 @@
 
 ## 接手与交付
 
-构建输出为 dist，版本安装包输出为 artifacts/releases/0.9.0-preview.1。两个 Agent 各用固定分支，完成后直接提交、推送；用户说合并时再合入 main。安装包按交付指南检查版本与内容。许可记录集中在许可文档中。[协作指南](../CONTRIBUTING.md) · [交付指南](release-guide.md) · [许可说明](licensing.md)
+构建输出为 dist，版本安装包输出为 artifacts/releases/0.9.0。两个 Agent 各用固定分支，完成后直接提交、推送；用户说合并时再合入 main。安装包按交付指南检查版本与内容。许可记录集中在许可文档中。[协作指南](../CONTRIBUTING.md) · [交付指南](release-guide.md) · [许可说明](licensing.md)
