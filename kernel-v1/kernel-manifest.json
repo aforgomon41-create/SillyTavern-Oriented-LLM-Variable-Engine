@@ -1,0 +1,12 @@
+{
+  "abiVersion": 1,
+  "abiMinor": 1,
+  "version": "0.11.1",
+  "url": "kernel.bab62d48bfcff800da38465227491fb7f79418a6bcc7ca2887732913c6b5e64d.min.js",
+  "sha256": "bab62d48bfcff800da38465227491fb7f79418a6bcc7ca2887732913c6b5e64d",
+  "bytes": 513417,
+  "gzipBytes": 155118,
+  "generatedAt": "2027-01-02T11:07:24.749Z",
+  "commit": "12bc793db9df78e97c11d44bc69949d207ef46f9",
+  "shortCommit": "12bc793"
+}
