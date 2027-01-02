@@ -1,3 +1,4 @@
+import { matchesChatResponse } from './chat-response.js';
 import { textDigest } from './slot-bindings.js';
 import { canonical, clone, fail, hash, id } from '../json.js';
 import { commitsByOwner, headKey } from '../history.js';
@@ -60,6 +61,7 @@ export interface HostContext {
 }
 interface ChatHeader { chat_metadata: Record<string, any>; user_name?: string; character_name?: string }
 type ChatFile = [ChatHeader, ...HostMessage[]];
+interface ChatProbe { expected?: ChatFile; previous?: string; matched?: string }
 type HeaderArchive = Omit<Archive, 'commits'>;
 
 /** The sole greeting can lose its last record when the player deletes a
@@ -204,6 +206,10 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   private readonly targets = new WeakMap<Binding, number>();
   private generation = id('generation');
   private baseline?: string | null;
+  // Only one confirmed response tag and its archive identity. Never retain a second chat.
+  private confirmed?: { tag: string; hash: string; authoring: string };
+  private verifiedHead?: string;
+  hasVerifiedHead(id: string): boolean { return this.verifiedHead === id; }
   private nativeBaseline?: string | null;
   private deletionSeen = false;
   readonly storageKey: string;
@@ -217,6 +223,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   private written = new Set<string>();
   markDeletion(): void { this.deletionSeen = true; }
   resetBaseline(value: string | null | undefined = undefined): void {
+    this.confirmed = undefined; this.verifiedHead = undefined;
     this.baseline = value;
     this.nativeBaseline = value;
   }
@@ -319,19 +326,31 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     const ctx = this.ctx();
     return archiveFromChat(ctx.chatMetadata, ctx.chat, this.storageKey, true);
   }
-  private async post(path: string, body: unknown): Promise<any> {
+  private async request(path: string, body: unknown): Promise<Response> {
     const ctx = this.ctx();
     const options = { method: 'POST', headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body), [engineRequest]: true };
     const response = await this.fetcher(path, options);
     if (!response.ok) fail('HOST_SAVE_FAILED', `酒馆请求失败（${response.status}）：${path}`);
-    return response.json();
+    return response;
+  }
+  private async post(path: string, body: unknown): Promise<any> {
+    return (await this.request(path, body)).json();
   }
   private address(): Record<string, string> {
     const ctx = this.ctx(), character = (ctx.characters as Record<string, any>)[String(ctx.characterId)];
     return { file_name: ctx.chatId, avatar_url: character.avatar, ch_name: character.name };
   }
-  async readFile(): Promise<ChatFile | undefined> {
-    const data = await this.post('/api/chats/get', this.address());
+  async readFile(probe?: ChatProbe): Promise<ChatFile | undefined> {
+    const response = await this.request('/api/chats/get', this.address());
+    const tag = response.headers?.get('etag');
+    // The host still reads the file. Stop consuming the body only if the
+    // server identified the exact bytes we have already validated locally.
+    if (probe && tag && (probe.previous === tag || (probe.expected && await matchesChatResponse(response, probe.expected)))) {
+      probe.matched = tag;
+      void response.body?.cancel().catch(() => undefined);
+      return probe.expected;
+    }
+    const data = await response.json();
     if (!Array.isArray(data) || !data.length) return undefined;
     return data as ChatFile;
   }
@@ -356,6 +375,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   }
   /** Validate one namespace against a pre-read disk snapshot during a native save. */
   async prepareNativeSaveGuard(body: any, remote: ChatFile | undefined): Promise<void> {
+    this.verifiedHead = undefined;
     const address = this.address();
     if (body.file_name !== address.file_name || body.avatar_url !== address.avatar_url) return;
     if (!Array.isArray(body.chat) || !body.chat.length) return;
@@ -452,7 +472,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       const response = await send();
       if (response.ok) {
         try {
-          const saved = await this.readFile();
+          const saved = await this.readFile({ expected: body.chat });
           await this.confirmNativeSaveGuard(saved);
         } catch {
           // Leave baseline/nativeBaseline unchanged until disk state can be verified cleanly.
@@ -625,7 +645,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (!chat || original !== JSON.stringify([ctx.chatMetadata, ctx.chat])) fail('SOURCE_TEXT_CHANGED', '准备联合保存期间聊天已变化');
     const result = await this.post('/api/chats/save', { ...this.address(), chat, force: false });
     if (result?.ok !== true) fail('HOST_SAVE_FAILED', '酒馆没有确认联合保存');
-    const saved = await this.readFile();
+    const saved = await this.readFile({ expected: chat });
     if (!saved) fail('SAVE_VERIFY_FAILED', '联合保存无法回读');
     for (const [adapter, draft] of drafts) {
       const key = adapter.storageKey, messages = saved.slice(1) as HostMessage[];
@@ -642,6 +662,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     for (const [adapter, draft] of drafts) adapter.applyConfirmed(chat, draft, checks.get(adapter)!);
   }
   async save(input: SaveDraft): Promise<void> {
+    this.verifiedHead = undefined;
     const draft = clone(input);
     const key = this.storageKey;
     const record = draft.archive.commits[draft.commit.id];
@@ -691,10 +712,15 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
           return (m.swipe_id ?? 0) !== s.swipe || m.extra?.[key]?.headId !== s.head || m.mes !== s.text;
         })) fail('STALE_BINDING', '保存期间聊天内容或候选回复已变化，请核对后重试');
       };
-      const remote = await this.readFile();
-      const remoteArchive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key) : undefined;
-      const remoteHash = remoteArchive ? await hash(remoteArchive) : null;
       const draftHash = await hash(draft.archive);
+      const known = this.confirmed;
+      // Retries and view-only writes need the actual slots, even on a tag hit.
+      const probe: ChatProbe = {};
+      if (known && known.hash === this.baseline && known.hash !== draftHash &&
+          known.authoring === canonical(draft.archive.authoring ?? null)) probe.previous = known.tag;
+      const remote = await this.readFile(probe);
+      const remoteArchive = remote ? archiveFromChat(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key) : undefined;
+      const remoteHash = probe.matched ? known!.hash : remoteArchive ? await hash(remoteArchive) : null;
       const alreadySaved = remoteHash === draftHash;
       await assertDefinitionSnapshotUnchanged(remoteArchive, draft.archive);
       if (this.baseline === undefined) this.baseline = remoteHash;
@@ -710,9 +736,9 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       const state = await measure(this.performance, 'adapter.restore', () => VerifiedHistory.recover(this.history, draft.archive, draft.commit.id));
       if (this.blockTags !== false && await hash(draft.text) !== draft.commit.textDigest && !operationsMatchCommit(draft.text, draft.commit, this.blockTags)) fail('SAVE_TEXT_MISMATCH', '候选正文与提交摘要不对应，拒绝保存');
       const chat = measureSync(this.performance, 'adapter.pack', () => this.pack(draft.archive, draft.binding, draft.text, state, draft.commit.id));
-      const views = variableViews(chat[0].chat_metadata, chat.slice(1) as HostMessage[], key);
+      const views = () => variableViews(chat[0].chat_metadata, chat.slice(1) as HostMessage[], key);
       const viewsMatch = alreadySaved && remote && remote[0].chat_metadata?.[key]?.version === chat[0].chat_metadata[key].version
-        && canonical(variableViews(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key)) === canonical(views)
+        && canonical(variableViews(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key)) === canonical(views())
         && canonical(remote[0].chat_metadata?.[key]?.slots ?? null) === canonical(chat[0].chat_metadata[key].slots ?? null)
         && canonical(remote[0].chat_metadata?.[key]?.storage ?? null) === canonical(chat[0].chat_metadata[key].storage)
         && remote[0].chat_metadata?.tainted === true;
@@ -724,14 +750,15 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       }
       // No write: the pre-read is already the confirmed copy.
       let readback: ChatFile | undefined = viewsMatch ? remote : undefined;
-      if (!viewsMatch) try { readback = await measure(this.performance, 'adapter.readback', () => this.readFile()); }
+      const verification: ChatProbe = { expected: chat };
+      if (!viewsMatch) try { readback = await measure(this.performance, 'adapter.readback', () => this.readFile(verification)); }
       catch (err) {
         // Post-write transient readback failure should not block a confirmed { ok: true } save.
         this.onNotice?.('SAVE_READBACK_SKIPPED', `保存已确认，但回读校验遇到临时网络错误：${err instanceof Error ? err.message : String(err)}`);
       }
       if (readback) {
         const rows = readback.slice(1) as HostMessage[];
-        if (!viewsMatch) {
+        if (!viewsMatch && !verification.matched) {
           const confirmed = archiveFromChat(readback[0].chat_metadata ?? {}, rows, key);
           if (!confirmed || await hash(confirmed) !== draftHash) fail('SAVE_VERIFY_FAILED', '保存后回读的历史与候选不一致');
         }
@@ -742,10 +769,13 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         const savedMessage = rows.find(m => m.variables?.[m.swipe_id ?? 0]?.[key]?.commit?.id === savedId);
         for (const { index, text } of inputs.values()) if ((readback[index + 1] as HostMessage)?.mes !== text) fail('SAVE_TEXT_MISMATCH', '重放后的正文回读不一致');
         if (!savedMessage || savedMessage.mes !== expectedMes) fail('SAVE_TEXT_MISMATCH', '保存后的正文与操作结果不对应');
-        if (canonical(variableViews(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[], key)) !== canonical(views)) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
+        if (!verification.matched && canonical(variableViews(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[], key)) !== canonical(views())) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
       }
       checkLive();
       this.applyConfirmed(chat, draft, draftHash);
+      if (readback) this.verifiedHead = draft.commit.id;
+      this.confirmed = verification.matched
+        ? { tag: verification.matched, hash: draftHash, authoring: canonical(draft.archive.authoring ?? null) } : undefined;
     }));
   }
   private applyConfirmed(chat: ChatFile, draft: SaveDraft, draftHash: string): void {

@@ -24,6 +24,26 @@ export class SolveRuntime {
   private hookQueued = 0;
   private revision = 0;
   private historyIndexes?: RuntimeIndexes;
+  // Only the selected ancestry counts. A sibling swipe may legitimately use
+  // the same action ID. Keep references to immutable commits, never state copies.
+  private actionsByKey?: Map<string, Commit>;
+  private selectedActions(): Map<string, Commit> {
+    if (this.actionsByKey) return this.actionsByKey;
+    const index = new Map<string, Commit>(), seen = new Set<string>();
+    for (let cursor: string | null = this.currentHead; cursor;) {
+      if (seen.has(cursor)) fail('HISTORY_CYCLE', '历史父链循环');
+      seen.add(cursor);
+      const record: Commit | undefined = this.currentArchive.commits[cursor];
+      if (!record) fail('BROKEN_HISTORY', '动作索引缺少上游提交');
+      const owner = headKey(record.binding);
+      for (const action of record.actions) {
+        const key = owner + ':' + action.actionId;
+        if (!index.has(key)) index.set(key, record);
+      }
+      cursor = record.parentId;
+    }
+    return this.actionsByKey = index;
+  }
   constructor(public readonly core: SolveCore, private currentArchive: Archive, headId: string, private adapter: ArchiveAdapter,
     private restoreState: typeof restore | undefined = undefined, private facetDispatch: FacetDispatch = {}, readonly performance = new PerformanceTrace(),
     readonly history = new VerifiedHistory({}, performance)) {
@@ -123,9 +143,10 @@ export class SolveRuntime {
     const state = await (this.restoreState ? this.restoreState(this.currentArchive, headId) : VerifiedHistory.recover(this.history, this.currentArchive, headId));
     if (epoch !== this.epoch) fail('STALE_SELECTION', '选中历史已经改变');
     if (stillSelected && !stillSelected()) return;
+    this.actionsByKey = undefined;
     this.currentHead = headId; this.setState(state);
   }
-  invalidate(clearHistory = true): void { this.epoch++; this.setState(undefined); if (clearHistory) this.history.clear(); }
+  invalidate(clearHistory = true): void { this.epoch++; this.actionsByKey = undefined; this.setState(undefined); if (clearHistory) this.history.clear(); }
   submit(action: Action, binding: Binding, text: string, options: { expectedHead?: string; sourceText?: string } = {}): Promise<Commit> {
     const epoch = this.epoch;
     const expectedHead = options.expectedHead, sourceText = options.sourceText;
@@ -141,18 +162,14 @@ export class SolveRuntime {
       if (epoch !== this.epoch) fail('STALE_ACTION', '身份检查期间选中历史已改变');
       if (expectedHead && this.currentHead !== expectedHead) fail('HEAD_CHANGED', '状态已变化，请重新提交');
       const key = `${headKey(identity)}:${input.actionId}`;
-      let previous: Commit | undefined;
-      for (let cursor: string | null = this.currentHead; cursor;) {
-        const record: Commit = this.currentArchive.commits[cursor]!;
-        if (headKey(record.binding) === headKey(identity) && record.actions.some(a => a.actionId === input.actionId)) { previous = record; break; }
-        cursor = record.parentId;
-      }
+      const previous = this.selectedActions().get(key);
       if (previous) {
         const old = previous.actions.find(a => a.actionId === input.actionId)!;
         if (canonical(old) !== canonical(input)) fail('ACTION_ID_CONFLICT', '同一动作编号对应不同操作');
         return clone(previous);
       }
       let draft = this.pending.get(key);
+      const retrying = Boolean(draft);
       if (draft) {
         if (canonical(draft.commit.actions.at(-1)) !== canonical(input)) fail('ACTION_ID_CONFLICT', '待保存动作内容不同');
         if (draft.expectedHead !== this.currentHead) fail('PENDING_CONFLICT', '待保存草稿基线已变化');
@@ -196,6 +213,13 @@ export class SolveRuntime {
       const confirmedState = await measure(this.performance, 'runtime.confirm', () => VerifiedHistory.recover(this.history, draft!.archive, draft!.commit.id));
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存恢复期间选中历史已改变');
       this.currentArchive = draft.archive; this.currentHead = draft.commit.id;
+      // A normal revision carries all actions of the replaced head. A
+      // recovered draft may carry a different archive, so rebuild on demand.
+      if (retrying) this.actionsByKey = undefined;
+      else if (this.actionsByKey) {
+        const owner = headKey(draft.commit.binding);
+        for (const action of draft.commit.actions) this.actionsByKey.set(owner + ':' + action.actionId, draft.commit);
+      }
       this.setState(confirmedState);
       this.pending.delete(key);
       if (this.core.definition.facets?.some(facet => facet.runtimeHooks?.onStateCommitted)) committed = { commit: clone(draft.commit), state: clone(confirmedState) };
@@ -239,6 +263,7 @@ export class SolveRuntime {
       await this.adapter.save(clone(draft));
       await this.adapter.assertCurrent(draft.binding);
       if (epoch !== this.epoch) fail('STALE_ACTION', '保存确认期间历史已改变');
+      this.actionsByKey = undefined;
       this.currentArchive = draft.archive; this.currentHead = draft.commit.id; this.setState(state); this.pending.delete(key);
       return clone(draft.commit);
     });

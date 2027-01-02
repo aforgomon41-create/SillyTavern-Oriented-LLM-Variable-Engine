@@ -180,3 +180,25 @@ test('待保存草稿刷新后可重绑临时token，正文变化则拒绝覆盖
   await loaded.submit(a, { ...binding, generationToken: 'new' }, '候选正文', { sourceText: '原正文' });
   assert.equal((loaded.getState().data.characters as any).alice.hp, 90);
 });
+
+test('动作查重只看当前分支，追加修订取最近提交，切换后不串用结果', async () => {
+  let writes = 0;
+  const { runtime, headId } = await setup({ ...noop, async save() { writes++; } });
+  const first = await runtime.submit(action('hit'), binding, '第一版');
+  const revision = await runtime.submit(action('extra', -5), binding, '第二版');
+  const next = { ...binding, messageId: 'next' };
+  await runtime.submit(action('hit', -2), next, '下一楼');
+  assert.equal((await runtime.submit(action('hit'), binding, '重复')).id, revision.id);
+  await assert.rejects(runtime.submit(action('hit', -3), binding, '冲突'), { code: 'ACTION_ID_CONFLICT' });
+  assert.equal(writes, 3);
+  await runtime.select(first.id);
+  assert.equal((await runtime.submit(action('hit'), binding, '重复')).id, first.id);
+  await runtime.select(headId);
+  await runtime.submit(action('hit', -3), binding, '另一条分支');
+  assert.equal(runtime.getValue('@alice.hp'), 97);
+  assert.equal(writes, 4);
+  await runtime.select(revision.id);
+  assert.equal((await runtime.submit(action('hit'), binding, '切回')).id, revision.id);
+  assert.equal(runtime.getValue('@alice.hp'), 85);
+  assert.equal(writes, 4);
+});

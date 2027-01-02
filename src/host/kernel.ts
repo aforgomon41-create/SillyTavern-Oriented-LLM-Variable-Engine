@@ -306,7 +306,7 @@ function createKernel(scope: any, initial: { native?: boolean } = {}): SolveKern
               const surviving = activeControllersForChat(body.file_name);
               if (surviving.length) {
                 let saved: any;
-                try { saved = await surviving[0]!.adapter.readFile(); } catch { saved = undefined; }
+                try { saved = await surviving[0]!.adapter.readFile({ expected: body.chat }); } catch { saved = undefined; }
                 if (saved !== undefined) {
                   for (const c of surviving) await c.confirmNativeSave(saved);
                 }

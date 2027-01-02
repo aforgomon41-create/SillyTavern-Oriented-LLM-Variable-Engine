@@ -137,6 +137,7 @@ export class SillyTavernController {
   private cacheError?: string;
   private pendingImportError?: string;
   private nativeHistoryChanged = false;
+  private savedRevision?: number;
   private delayedDeletion?: { start: number; swipe: number; generation: number; runtime: SolveRuntime };
   private listeners = new Set<() => void>();
   readonly journal = new DiagnosticJournal();
@@ -1054,9 +1055,16 @@ export class SillyTavernController {
     if (initialText !== undefined && text !== initialText && this.blockTags !== false) { this.record('REPLY_CHANGED', `楼层 ${index} 的回复在处理前被改动，按最新正文处理`); }
     const raw = this.blockTags === false ? {} : readMessageBlocks(text!, tags);
     const existingId = message.extra?.[this.storageKey]?.headId, existing = existingId ? this.runtime.getCommit(existingId) : undefined;
-    if (this.blockTags !== false && existing?.binding.swipeId === binding.swipeId && (existing.textDigest === await hash(text!) || operationsMatchCommit(text!, existing, tags)) && existing.actions.length) {
+    const sameText = this.blockTags !== false && existing?.binding.swipeId === binding.swipeId && existing.textDigest === await hash(text!);
+    if (this.blockTags !== false && existing?.binding.swipeId === binding.swipeId && (sameText || operationsMatchCommit(text!, existing, tags)) && existing.actions.length) {
       const selected = this.findParent(this.context().chat.length, undefined, true);
       if (this.runtime.headId !== selected) await this.runtime.select(selected);
+      // A second delivery of the same reply needs no pack, write or server probe.
+      // A selection change, reload, missing slot or stale public view still takes the repair path.
+      if (sameText && this.savedRevision === this.getRevision() && this.adapter.hasVerifiedHead(existing.id) &&
+          existing.id === this.runtime.headId && !this.nativeHistoryChanged && !this.runtime.pendingCount &&
+          message.variables?.[message.swipe_id ?? 0]?.[this.storageKey]?.commit?.id === storeToken(existing.id) &&
+          await this.hasCurrentProjection()) return existing;
       await this.syncVariableViews(); return existing;
     }
     if (raw.mutual && (!existing || existing.binding.swipeId !== binding.swipeId || (existing.textDigest !== await hash(text!) && !operationsMatchCommit(text!, existing, tags)))) {
@@ -1099,16 +1107,20 @@ export class SillyTavernController {
     } : undefined;
     return this.persist(() => this.runtime.submit({ actionId, kind: 'operations', source: 'model', operations, ...(authorInputs ? { authorInputs } : {}) }, binding, finalText, this.blockTags === false ? {} : { sourceText: text! }));
   }
-  private collecting?: { binding: Binding; inputs: Action[]; results: Promise<Commit[]> };
-  /** Wait for edits accepted before this call. No artificial delay for serial callers. */
-  async flush(): Promise<void> {
+  private collecting?: { binding: Binding; inputs: Action[]; results: Promise<Commit[]>; release(): void };
+  private closeBatch(): void {
+    this.collecting?.release();
     this.collecting = undefined;
+  }
+  /** End the collection window immediately and wait for all preceding edits. */
+  async flush(): Promise<void> {
+    this.closeBatch();
     await this.processing;
     this.assertBound();
     if (this.pendingImportError || this.runtime.pendingCount) fail('PENDING_SAVE', '仍有未保存的操作');
   }
   private enqueue<T>(task: () => Promise<T>, announce = true): Promise<T> {
-    this.collecting = undefined; // Any unrelated task is an ordering barrier.
+    this.closeBatch(); // Any unrelated task is an ordering barrier.
     this.queued++; if (announce) this.notify();
     const promise = this.processing.then(() => { this.assertBound(); return task(); }).catch(error => { this.report(error); throw error; });
     const settled = promise.finally(() => { this.queued--; this.notify(); });
@@ -1290,8 +1302,9 @@ export class SillyTavernController {
     try {
       if (this.nativeHistoryChanged) { await this.adapter.reconcileNativeSave(this.runtime.archive); this.nativeHistoryChanged = false; }
       const result = await measure(this.performance, 'controller.mutation', task);
+      this.savedRevision = this.ready ? this.getRevision() : undefined;
       this.scheduleSnapshot();
-      this.record('ARCHIVED', '状态已保存并通过回读核验');
+      this.record('ARCHIVED', '酒馆已确认保存状态');
       if (align) {
         const index = this.context().chat.findLastIndex(m => m.extra?.[this.storageKey]?.messageId === result.binding.messageId);
         if (index >= 0) await this.finishRevision(index);
@@ -1432,17 +1445,29 @@ export class SillyTavernController {
     if (batch && batch.inputs.length < 32 && batch.binding.chatId === binding.chatId &&
         batch.binding.generationToken === binding.generationToken && headKey(batch.binding) === headKey(binding)) {
       const slot = batch.inputs.push(input) - 1;
+      if (batch.inputs.length === 32) this.closeBatch();
       return (await batch.results)[slot]!;
     }
     const inputs = [input];
+    // One bounded window, never extended by a later edit. Reserve the queue
+    // position now so flush, undo and generation cannot overtake these edits.
+    let release!: () => void;
+    const windowClosed = new Promise<void>(resolve => {
+      const timer = setTimeout(() => {
+        if (this.collecting?.inputs === inputs) this.closeBatch();
+        else resolve();
+      }, 12);
+      release = () => { clearTimeout(timer); resolve(); };
+    });
     const results = this.enqueue(async () => {
-      if (this.collecting?.inputs === inputs) this.collecting = undefined;
+      await windowClosed;
+      this.assertBound();
       const commits: Commit[] = [];
       const last = await this.submitUserInternal(input, index, binding, undefined,
         inputs.length > 1 ? { inputs, commits } : undefined);
       return commits.length ? commits : [last];
     }, false);
-    this.collecting = { binding, inputs, results };
+    this.collecting = { binding, inputs, results, release };
     this.notify();
     return (await results)[0]!;
   }
@@ -2008,6 +2033,7 @@ export class SillyTavernController {
   }
   dispose(): void {
     if (this.disposed) return;
+    this.closeBatch(); this.savedRevision = undefined;
     this.selection = undefined;
     this.generationEpoch++; this.finalizingGeneration = false; this.releaseGeneration?.();
     clearTimeout(this.cacheTimer); this.cacheTimer = undefined;
