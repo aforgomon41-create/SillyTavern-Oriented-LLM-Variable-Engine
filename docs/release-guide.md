@@ -1,6 +1,6 @@
 # 正式交付与复现
 
-当前正式版为 0.11.0。GitHub Release 仅发布正式版，历史预发布保留。
+当前正式版为 0.11.1。GitHub Release 仅发布正式版，历史预发布保留。
 
 ## 构建与打包
 
@@ -40,7 +40,7 @@ npm run test:release
 每个版本或里程碑完成并合并到 `main` 后（除非用户明确要求暂缓推送或发布），收尾阶段必须完成以下步骤：
 
 1. 执行 `npm run check:portable`、`npm run build:pages`、`npm run package`、`npm run test:release` 且全部通过。
-2. 确认 `main` 上的最终提交已通过检查，版本号为三段数字。创建对应的新标签，如 `v0.11.0`，用 `git push --atomic origin main refs/tags/v0.11.0` 一起推送。不得覆盖版本标签。
+2. 确认 `main` 上的最终提交已通过检查，版本号为三段数字。创建对应的新标签，如 `v0.11.1`，用 `git push --atomic origin main refs/tags/v0.11.1` 一起推送。不得覆盖版本标签。
 3. GitHub Pages 使用 Actions 部署。`pages.yml` 在主分支的 package.json 变化时运行，也可手动触发。只有版本标签指向当前提交时才部署。网站和 jsDelivr 共用一份不含 .map 的构建产物。`gh-pages` 是用于保留已有下载链接的滚动标签，仓库只有 `main` 分支。
 4. 确认网站部署和 jsDelivr 缓存刷新完成。回读 `kernel-v1/kernel-manifest.json` 与 `latest/version.json`，核对 sha256、bytes、shortCommit。
 5. 在 GitHub 创建正式 Release，上传 5 个压缩包和 2 个校验文件，核对附件摘要与最新版本标记。

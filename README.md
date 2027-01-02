@@ -1,10 +1,12 @@
 # SOLVE · 酒馆变量引擎
 
-**SOLVE 0.11.0** 为 SillyTavern 1.19.x 的单角色聊天管理变量。角色卡或预设作者定义要记录的内容，模型在回复里写出变化，SOLVE 校验、执行并保存结果。
+**SOLVE 0.11.1** 为 SillyTavern 1.19.x 的单角色聊天管理变量。角色卡或预设作者定义要记录的内容，模型在回复里写出变化，SOLVE 校验、执行并保存结果。
 
 [下载正式版](https://github.com/aforgomon41-create/SillyTavern-Oriented-LLM-Variable-Engine/releases/latest) · [在线加载](https://aforgomon41-create.github.io/SillyTavern-Oriented-LLM-Variable-Engine/) · [作者指南](docs/authoring.md) · [接口文档](docs/debug-api.md) · [MIT 许可](LICENSE)
 
-**升级前请备份聊天，并先更新所有读取同一份存档的设备和脚本。** 本版能读取旧档。首次按新布局保存后，旧内核无法打开新档。需要回退时，请恢复升级前的备份。 [查看存档说明](docs/storage-format.md) · [了解工作流程](docs/workflow.md)
+本版优化了连续保存和长聊天的动作查重，沿用 0.11.0 的存档格式。[性能与限制](docs/performance.md)
+
+**从 0.11.0 之前的版本升级时，请备份聊天，并先更新所有读取同一份存档的设备和脚本。** 本版能读取旧档。首次按新布局保存后，0.11.0 之前的内核无法打开新档。需要回退时，请恢复升级前的备份。 [查看存档说明](docs/storage-format.md) · [了解工作流程](docs/workflow.md)
 
 ## 一次购买如何记账
 

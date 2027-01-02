@@ -27,7 +27,7 @@ console.log(kernel.version, kernel.abiVersion, kernel.abiMinor, kernel.listNames
 
 默认继续写格式 3。只有所有设备均已更新到支持格式 4 的版本，才建议显式开启 `storageVersion: 4`。升级前请备份聊天。
 
-## 预设内置离线内核（0.11.0）
+## 预设内置离线内核（0.11.1）
 
 本版发行包可直接离线启动。未固定发布公钥时，离线入口继续使用内置版本，不会自动替换内核。
 
