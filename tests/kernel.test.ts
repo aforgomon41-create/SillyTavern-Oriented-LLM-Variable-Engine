@@ -344,10 +344,11 @@ test('2. 双命名空间并发写入与保存回读', async () => {
   assert.equal(env.ctx.chat[1]!.variables![0]!.foreignVar, 42);
   assert.equal(env.ctx.chatMetadata.thirdPartyMeta.kept, true);
 
-  // Re-binding an already-bound floor preserves format-3 compact ref
-  assert.ok(env.ctx.chat[1]!.extra!.solve.ref, 'floor 1 should have compact format-3 ref');
+  // Rebinding retains runtime identity without writing an extra pointer.
+  const bound = env.ctx.chat[1]!.extra!.solve.headId; assert.ok(bound);
   solveCtrl.adapter.binding(1);
-  assert.ok(env.ctx.chat[1]!.extra!.solve.ref, 'adapter.binding() must preserve compact format-3 ref');
+  assert.equal(env.ctx.chat[1]!.extra!.solve.headId, bound);
+  assert.equal(structuredClone(env.ctx.chat[1]!.extra!).solve, undefined);
 
   // Native /api/chats/save (JSON and gzip) preserves both namespaces and foreign fields
   const nativeBody = JSON.stringify({
@@ -522,10 +523,10 @@ test('3. 双命名空间 Swipe 切换与单次位移删除', async () => {
   assert.equal(msg.swipe_info[1].extra.kami.nativeIndex, 1);
   assert.equal(msg.extra.solve.headId, solveHead2);
   assert.equal(msg.extra.kami.headId, kamiHead2);
-  assert.ok(msg.swipe_info[0].extra.solve.ref, 'surviving solve swipe_info[0] keeps format-3 ref');
-  assert.ok(msg.swipe_info[1].extra.kami.ref, 'surviving kami swipe_info[1] keeps format-3 ref');
-  assert.ok(msg.extra.solve.ref, 'selected solve extra keeps format-3 ref');
-  assert.ok(msg.extra.kami.ref, 'selected kami extra keeps format-3 ref');
+  assert.equal(msg.swipe_info[0].extra.solve.ref, undefined);
+  assert.equal(msg.swipe_info[1].extra.kami.ref, undefined);
+  assert.equal(msg.extra.solve.ref, undefined);
+  assert.equal(msg.extra.kami.ref, undefined);
   assert.equal(solveCtrl.getValue('hp'), 60);
   assert.equal(kamiCtrl.getValue('narrative.scene'), 's2-scene');
 

@@ -44,6 +44,7 @@ test('格式2的所有旧修订与模块事件可转换到格式3，保留完整
   for (const message of file.slice(1)) for (const extra of [message.extra, ...(message.swipe_info ?? []).map((info: any) => info.extra)]) {
     if (!extra?.solve) continue;
     const saved = extra.solve;
+    delete extra.solve; // 模拟旧版可序列化的身份字段
     extra.solve = { messageId: saved.messageId, swipeId: saved.swipeId, nativeIndex: saved.nativeIndex, headId: saved.headId };
   }
   const { commits: _commits, ...header } = original;
@@ -103,10 +104,10 @@ test('聊天快照只保留数据和执行状态，短提交编号可直接用�
   assert.ok((await c.compareCommits(first, last)).dataPatch.length > 0);
   const file = env.files.get(env.ctx.chatId)!;
   assert.equal(file[0].chat_metadata.solve.heads, undefined);
-  assert.deepEqual(Object.keys(file[2].extra.solve), ['ref']);
+  assert.equal(file[2].extra.solve, undefined);
   env.saveNative();
   const nativeSaved = env.files.get(env.ctx.chatId)!;
-  assert.deepEqual(Object.keys(nativeSaved[2].extra.solve), ['ref']);
+  assert.equal(nativeSaved[2].extra.solve, undefined);
   assert.deepEqual(archiveFromChat(nativeSaved[0].chat_metadata, nativeSaved.slice(1)), c.runtime.archive);
   c.dispose();
 });

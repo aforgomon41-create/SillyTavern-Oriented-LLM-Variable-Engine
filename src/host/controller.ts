@@ -632,7 +632,7 @@ export class SillyTavernController {
           pointer.ref !== storeToken(pointer.headId))) ||
           (!pointer && (message.swipe_info?.[slot]?.extra?.[key]?.ref !== undefined ||
             [3, 4].includes(message.variables?.[slot]?.[key]?.version)))))
-        expandPointers([message], key, this.context().chatMetadata[key]?.storage);
+        expandPointers([message], key, this.context().chatMetadata[key]?.storage, this.context().chatMetadata[key]?.version === '0.5-slots');
       if (message) cursor?.observe(i, message);
       const head = message?.extra?.[key]?.headId;
       if (!head) {
@@ -1062,8 +1062,8 @@ export class SillyTavernController {
     if (raw.mutual && (!existing || existing.binding.swipeId !== binding.swipeId || (existing.textDigest !== await hash(text!) && !operationsMatchCommit(text!, existing, tags)))) {
       this.record('UNTRUSTED_MUTUAL_BLOCK_IGNORED', '模型输出中出现未授权的玩家操作块，已自动忽略并继续执行', 'warning');
     }
-    const parent = existing?.binding.swipeId === binding.swipeId && existing.parentId ? existing.parentId : this.findParent(index);
-    await this.runtime.select(parent);
+    const parent = existing?.binding.swipeId === binding.swipeId && existing.parentId ? existing.parentId : this.parentForNewReply(index);
+    if (this.runtime.headId !== parent) await this.runtime.select(parent);
     const pending = this.runtime.exportPending().find(d => headKey(d.binding) === headKey(binding));
     if (pending) {
       const priorAction = pending.commit.actions.at(-1)!;
@@ -1074,8 +1074,7 @@ export class SillyTavernController {
     let finalText = text!;
     if (this.mode() === 'in-band') {
       // A reply without operations still advances the engine round (or persists a pending empty-chat genesis).
-      const hasDiskArchive = Boolean(this.adapter.loadMemory());
-      if (!raw.model && !this.core.definition.round && hasDiskArchive) {
+      if (!raw.model && !this.core.definition.round && this.context().chatMetadata[this.storageKey]) {
         await this.finishRevision(index);
         await this.syncVariableViews(); return undefined;
       }

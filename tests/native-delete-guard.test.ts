@@ -223,9 +223,9 @@ test('场景 3：#0 楼被外部美化/MVU 脚本抹掉 variables[0][key] 后删
   host.ctx.chat.push({ mes: '后续楼层', extra: {}, swipe_id: 0, swipes: ['后续楼层'], swipe_info: [{ extra: {} }], variables: [{}] });
   await lease.controller!.submit({ $set: { 'narrative.characters.bob': { name: 'Bob' } } }, { index: 1 });
 
-  // External beautification/MVU script overwrites chat[0].variables[0], dropping kami slot while extra.kami.ref remains
+  // External beautification/MVU script overwrites chat[0].variables[0], dropping kami slot while in-memory identity remains
   host.ctx.chat[0]!.variables = [{ mvuVar: { hp: 10 } }];
-  assert.ok(host.ctx.chat[0]!.extra?.kami?.ref, 'extra.kami.ref 仍在');
+  assert.ok(host.ctx.chat[0]!.extra?.kami?.headId, '内存中的绑定仍在');
   assert.equal(host.ctx.chat[0]!.variables![0]!.kami, undefined, 'variables[0].kami 已被外部脚本抹除');
 
   // Player deletes #1..N back to #0 and SillyTavern saves

@@ -18,6 +18,7 @@ function legacy(file: any[]) {
     for (const extra of [message.extra, ...(message.swipe_info ?? []).map((info: any) => info.extra)]) {
       if (extra?.solve) {
         const saved = extra.solve;
+        delete extra.solve; // 旧版把完整绑定存入 extra
         extra.solve = { messageId: saved.messageId, swipeId: saved.swipeId, nativeIndex: saved.nativeIndex, headId: saved.headId,
           commits: Object.fromEntries(Object.entries(archive.commits).filter(([, record]) => headKey(record.binding) === headKey(saved))) };
       }

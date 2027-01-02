@@ -500,8 +500,8 @@ test('边界 (b)：anchorIndex 存在多 Swipe 历史时平滑迁移清理非当
   const diskAnchor = disk[2];
   assert.equal(diskAnchor.swipe_info[0].extra?.kami, undefined);
   assert.equal(diskAnchor.variables[0]?.kami, undefined);
-  assert.ok(diskAnchor.swipe_info[1].extra?.kami?.ref);
-  assert.ok(diskAnchor.swipe_info[0].extra?.solve?.ref);
+  assert.ok(diskAnchor.variables[1].kami.commit.id);
+  assert.ok(diskAnchor.variables[0].solve.commit.id);
   const kamiDiskArchive = archiveFromChat(disk[0].chat_metadata, disk.slice(1), 'kami')!;
   const kamiHead = Object.values(kamiDiskArchive.heads)[0]!;
   assert.deepEqual((await restore(kamiDiskArchive, kamiHead)).data.narrative, {

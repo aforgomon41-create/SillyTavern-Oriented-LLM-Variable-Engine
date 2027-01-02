@@ -4,6 +4,7 @@ import { setup } from './host-fixture.js';
 import { attachSillyTavern } from '../src/host/controller.js';
 import { archiveFromChat } from '../src/host/sillytavern.js';
 import { expandPointers } from '../src/host/storage-pointers.js';
+import { readToken as expectedHead } from '../src/host/storage-tokens.js';
 import { canonical } from '../src/json.js';
 
 async function pair(storageVersion: 3 | 4) {
@@ -22,6 +23,17 @@ async function pair(storageVersion: 3 | 4) {
   assert.equal(e.controller.getValue('@alice.hp'), 70);
   e.controller.dispose();
   const file = structuredClone(e.files.get(e.ctx.chatId)!);
+  // Recreate the v3/v4 wire layout a pre-slot client would have written.
+  const header = file[0].chat_metadata.solve;
+  header.version = '0.5'; delete header.slots;
+  for (const row of file.slice(1)) {
+    for (const [n, slot] of (row.variables ?? []).entries()) if (slot?.solve) {
+      const marker = { ref: slot.solve.commit.id, ...(n ? { index: n } : {}) };
+      row.swipe_info[n].extra.solve = marker;
+      if ((row.swipe_id ?? 0) === n) row.extra.solve = { ...marker };
+    }
+  }
+  e.files.set(e.ctx.chatId, structuredClone(file));
   const open = async () => {
     e.switchChat(e.ctx.chatId);
     return attachSillyTavern(e.def, () => e.ctx, options, e.fetcher);
@@ -58,7 +70,7 @@ for (const version of [3, 4] as const) {
       assert.deepEqual(copy, original);
       expandPointers([m], 'solve', copy[0].chat_metadata.solve.storage);
       assert.equal(m.extra.solve.nativeIndex, 1);
-      assert.equal(m.extra.solve.ref, file[i + 1].extra.solve.ref);
+      assert.equal(m.extra.solve.headId, expectedHead(file[i + 1].extra.solve.ref));
       const once = structuredClone(copy);
       expandPointers([m], 'solve', copy[0].chat_metadata.solve.storage);
       assert.deepEqual(copy, once);
@@ -137,13 +149,13 @@ test('运行中丢失两份指针或更换引用后，按选中的正式记录�
   const c = await open(), row = e.ctx.chat[i]!;
   const head = c.runtime.headId;
   assert.equal(c.getValue('@alice.hp'), 70);
-  const expected = row.extra!.solve.ref;
+  const expected = row.extra!.solve.headId;
   row.extra!.solve.ref = 'c:?';
   assert.equal(c.getValue('@alice.hp'), 70);
-  assert.equal(row.extra!.solve.ref, expected);
+  assert.equal(row.extra!.solve.headId, expected);
   lose(row);
   assert.equal(c.getValue('@alice.hp'), 70);
-  assert.equal(row.extra!.solve.ref, expected);
+  assert.equal(row.extra!.solve.headId, expected);
   assert.equal(c.runtime.headId, head);
   c.dispose();
 });

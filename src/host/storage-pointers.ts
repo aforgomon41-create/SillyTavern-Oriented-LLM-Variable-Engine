@@ -1,7 +1,8 @@
+import { bindSlots, exposeBinding, textDigest } from './slot-bindings.js';
 import { repairPointers } from './repair-pointers.js';
 import { fail } from '../json.js';
 import { floorBinding, type ReadableStorage } from './storage.js';
-import { readToken, storeToken } from './storage-tokens.js';
+import { readToken } from './storage-tokens.js';
 import type { HostMessage } from './sillytavern.js';
 import type { Archive } from '../types.js';
 
@@ -33,36 +34,60 @@ export function rebindSwipeDeletionNamespace(
 ): void {
   const records = new Map(previousSlots.flatMap(slot => slot?.[storageKey]?.commit?.id ? [[readToken(slot[storageKey].commit.id), slot[storageKey]] as const] : []));
   const slots = (message.variables ?? []) as Record<string, any>[];
-  for (let index = 0; index < slots.length; index++) {
-    const saved = message.swipe_info?.[index]?.extra?.[storageKey];
-    const headId = index < (message.swipes?.length ?? 0) && saved ? saved.headId ?? (saved.ref ? readToken(saved.ref) : undefined) : undefined;
+  // A fresh, uncommitted last choice can have no variable bag yet. In that
+  // case equal lengths do not prove that the host already shifted the bags.
+  const info = message.swipe_info ??= [];
+  const texts = (message.swipes ?? []).map(textDigest);
+  const matches = new Map<string, string[]>();
+  for (const id of records.keys()) {
+    const digest = archive.commits[id]?.textDigest;
+    if (!digest) continue;
+    const group = matches.get(digest) ?? [];
+    group.push(id); matches.set(digest, group);
+  }
+  const used = new Set<string>();
+  const assignments = slots.map((slot, index) => {
+    const saved = info[index]?.extra?.[storageKey];
+    const fallback = slot?.[storageKey]?.commit?.id;
+    let headId = saved?.headId ?? (saved?.ref ? readToken(saved.ref) : fallback ? readToken(fallback) : undefined);
+    const text = texts[index], candidates = text && matches.get(text);
+    if (!saved?.headId && !saved?.ref && text) {
+      if (candidates && candidates.length === 1 && texts.indexOf(text) === texts.lastIndexOf(text)) headId = candidates[0];
+      else if (headId && archive.commits[headId]?.textDigest !== text) {
+        const belongsElsewhere = texts.includes(archive.commits[headId]?.textDigest ?? '');
+        // An unallocated final swipe can take the deleted swipe's old index.
+        // With no surviving binding or text match, it must not inherit its effects.
+        const removedInPlace = index === event.swipeId && previousSlots.length === slots.length && !candidates;
+        if (belongsElsewhere || removedInPlace) headId = undefined;
+      }
+    }
+    if (headId && used.has(headId)) fail('STORAGE_HEAD_MISMATCH', '删除候选后记录归属不唯一');
+    if (headId) used.add(headId);
+    if (headId && !records.has(headId)) fail('STORAGE_MISSING', '删除后缺少存活回复的正式变量');
+    return headId;
+  });
+  for (const [index, headId] of assignments.entries()) {
+    const saved = info[index]?.extra?.[storageKey];
     const commit = headId ? archive.commits[headId] : undefined;
     if (!commit) { delete slots[index]![storageKey]; continue; }
+    while (info.length <= index) info.push({});
+    (info[index] ??= {}).extra ??= {};
     const floor = records.get(commit.id);
     if (!floor) fail('STORAGE_MISSING', '删除后缺少存活回复的正式变量');
     slots[index]![storageKey] = floor;
     const meta = { messageId: commit.binding.messageId, swipeId: commit.binding.swipeId, nativeIndex: index, headId: commit.id };
     if (floor.version === 3 || floor.version === 4) {
-      const compact = { ref: storeToken(commit.id), ...(index ? { index } : {}), ...(saved.commits ? { commits: saved.commits } : {}) };
-      for (const [k, v] of Object.entries(meta)) {
-        Object.defineProperty(compact, k, { value: v, writable: true, configurable: true, enumerable: false });
-      }
-      message.swipe_info![index]!.extra![storageKey] = compact;
+      exposeBinding(message.swipe_info![index]!.extra ??= {}, storageKey, meta);
     } else {
-      message.swipe_info![index]!.extra![storageKey] = { ...meta, ...(saved.commits ? { commits: saved.commits } : {}) };
+      message.swipe_info![index]!.extra![storageKey] = { ...meta, ...(saved?.commits ? { commits: saved.commits } : {}) };
     }
   }
   message.variables = slots;
   message.extra ??= {};
   const selected = message.swipe_info?.[event.newSwipeId]?.extra?.[storageKey];
   if (selected) {
-    const copy = { ...selected };
-    if (selected.ref !== undefined) {
-      for (const k of ['messageId', 'swipeId', 'nativeIndex', 'headId'] as const) {
-        if (selected[k] !== undefined) Object.defineProperty(copy, k, { value: selected[k], writable: true, configurable: true, enumerable: false });
-      }
-    }
-    message.extra[storageKey] = copy;
+    if ([3, 4].includes(slots[event.newSwipeId]?.[storageKey]?.version)) exposeBinding(message.extra, storageKey, { ...selected });
+    else message.extra[storageKey] = { ...selected };
   } else delete message.extra[storageKey];
 }
 
@@ -97,8 +122,21 @@ function copiedEmptySwipe(message: HostMessage, key: string, slot: number, extra
 }
 
 /** Hydrate only host identity pointers; persisted floor records stay compact and readable. */
-export function expandPointers(messages: HostMessage[], storageKey = 'solve', storage?: ReadableStorage): void {
+export function expandPointers(messages: HostMessage[], storageKey = 'solve', storage?: ReadableStorage, slotsOnly = false): void {
   for (const message of messages) {
+    const legacy = message.extra?.[storageKey]?.ref !== undefined ||
+      message.swipe_info?.some(i => i?.extra?.[storageKey]?.ref !== undefined);
+    if (legacy && slotsOnly) {
+      // A copied legacy extra cannot override the formal slot in a new file.
+      for (const extra of [message.extra, ...(message.swipe_info ?? []).map(i => i?.extra)]) {
+        const stale = extra?.[storageKey];
+        if (stale?.ref !== undefined && !stale.commits) delete extra![storageKey];
+      }
+    }
+    if (!legacy || slotsOnly) {
+      bindSlots(message, storageKey, storage);
+      continue;
+    }
     repairPointers(message, storageKey, storage);
     const selected = message.swipe_id ?? 0;
     const targets: Array<{ extra: Record<string, any> | undefined; isActive: boolean; slotIndex: number }> = [
@@ -179,7 +217,8 @@ export function expandPointers(messages: HostMessage[], storageKey = 'solve', st
     }
   }
 }
-export function compactPointers(messages: HostMessage[], storageKey = 'solve'): void {
+/** Verify the materialized identity before dropping all serialized pointers. */
+export function stripBindings(messages: HostMessage[], storageKey = 'solve'): void {
   for (const message of messages) {
     for (const extra of [message.extra, ...(message.swipe_info ?? []).map(info => info?.extra)]) {
       const saved = extra?.[storageKey];
@@ -188,7 +227,7 @@ export function compactPointers(messages: HostMessage[], storageKey = 'solve'): 
       if (![3, 4].includes(floor?.version) || readToken(floor.commit.id) !== saved.headId) fail('STORAGE_HEAD_MISMATCH', '无法保存回复指针');
       const binding = floorBinding(floor);
       if (binding.messageId !== saved.messageId || binding.swipeId !== saved.swipeId) fail('STORAGE_HEAD_MISMATCH', '无法保存消息绑定');
-      extra![storageKey] = { ref: storeToken(saved.headId), ...(index ? { index } : {}) };
+      delete extra![storageKey];
     }
   }
 }

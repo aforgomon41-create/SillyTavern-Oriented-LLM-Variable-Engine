@@ -1,3 +1,4 @@
+import { textDigest } from './slot-bindings.js';
 import { canonical, clone, fail, hash, id } from '../json.js';
 import { commitsByOwner, headKey } from '../history.js';
 import { PerformanceTrace, measure, measureSync } from '../performance.js';
@@ -5,8 +6,8 @@ import { VerifiedHistory } from '../verified-history.js';
 import type { Archive, ArchiveAdapter, Binding, Commit, LogicalState, SaveDraft } from '../types.js';
 import { activeVariableView, applyMessageVariableViews, variableViews, writeMessageVariableViews } from './variables.js';
 import { readFloor, readGeneses, storeGeneses } from './storage.js';
-import { readToken } from './storage-tokens.js';
-import { compactPointers, expandPointers } from './storage-pointers.js';
+import { readToken, storeToken } from './storage-tokens.js';
+import { stripBindings, expandPointers } from './storage-pointers.js';
 import { engineRequest } from './fetch-origin.js';
 import { DEFAULT_BLOCK_TAGS, operationsMatchCommit, type NamespaceBlockTags } from '../parser.js';
 import { assertDefinitionSnapshotUnchanged } from '../definition-snapshot.js';
@@ -70,10 +71,10 @@ function isGreetingSwipeRemoval(previous: HostMessage, next: HostMessage, key: s
   return before.some((_, removed) => {
     const pointer = previous.swipe_info?.[removed]?.extra?.[key] ??
       (removed === (previous.swipe_id ?? 0) ? previous.extra?.[key] : undefined);
-    return Boolean(pointer?.headId || pointer?.ref) && after.every((text, i) => {
+    return Boolean(pointer?.headId || pointer?.ref || previous.variables?.[removed]?.[key]?.commit) && after.every((text, i) => {
       const prior = i < removed ? i : i + 1;
       const saved = previous.swipe_info?.[prior]?.extra?.[key];
-      return text === before[prior] && !saved?.headId && !saved?.ref;
+      return text === before[prior] && !saved?.headId && !saved?.ref && !previous.variables?.[prior]?.[key]?.commit;
     });
   });
 }
@@ -110,6 +111,7 @@ export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[
       let cursor = firstOrphan(start);
       if (cursor && start === saved.headId) { selectedGap = true; affectedHeads?.add(start); }
       while (cursor && !carried.has(cursor)) {
+        Object.defineProperty(extra!, storageKey, { enumerable: true });
         carried.add(cursor); records[cursor] = clone(archive.commits[cursor]!); cursor = orphanNext.get(cursor) ?? null;
       }
     }
@@ -117,16 +119,21 @@ export function preserveOrphanAncestors(archive: Archive, messages: HostMessage[
   return selectedGap;
 }
 
-export function archiveFromChat(header: Record<string, any>, messages: HostMessage[], storageKey = 'solve'): Archive | undefined {
+export function archiveFromChat(header: Record<string, any>, messages: HostMessage[], storageKey = 'solve', live = false): Archive | undefined {
   if (!header[storageKey]) return undefined;
-  const { storage, ...base } = clone(header[storageKey]) as HeaderArchive & { storage?: ReadableStorage };
+  const { storage, slots, ...base } = clone(header[storageKey]) as HeaderArchive & { storage?: ReadableStorage; slots?: [number, number, number] };
+  if (header[storageKey].version === '0.5-slots') {
+    if (!storage || storage.version === 2 || (slots !== undefined && (!Array.isArray(slots) || slots.length !== 3 ||
+        !slots.every(n => Number.isSafeInteger(n) && n >= 0)))) fail('ARCHIVE_INVALID', '候选槽存档头无效');
+    base.version = '0.5';
+  }
   if (base.version !== '0.5' || !base.sessionId || !base.geneses || (!base.heads && storage?.version !== 3 && storage?.version !== 4)) fail('ARCHIVE_INVALID', `聊天中的 ${storageKey} 元数据无效`);
   if (storage && ![2, 3, 4].includes(storage.version)) fail('STORAGE_VERSION', '不支持此楼层存储版本，请更新SOLVE');
   if (storage?.version === 3 || storage?.version === 4) {
     // Detach pointers for read-only inspection. Slot realignment uses a separate array.
-    messages = messages.map(m => ({ ...m, extra: { ...m.extra },
+    if (!live) messages = messages.map(m => ({ ...m, extra: { ...m.extra },
       swipe_info: m.swipe_info?.map(info => ({ ...info, extra: { ...info?.extra } })) }));
-    expandPointers(messages, storageKey, storage);
+    expandPointers(messages, storageKey, storage, header[storageKey].version === '0.5-slots');
     base.geneses = readGeneses(base.geneses, base.definitionHash); base.heads = {};
   }
   const archive: Archive = { ...base, commits: {}, heads: {} };
@@ -165,6 +172,16 @@ export function archiveFromChat(header: Record<string, any>, messages: HostMessa
         }
       }
     }
+  }
+  // A deleted tail/branch or a changed swipe count can leave a stale snapshot.
+  // At an unchanged last saved location, a lost active commit is not a new swipe.
+  const snapshot = header.variables?.[storageKey]?.headId;
+  if (header[storageKey].version === '0.5-slots' && slots && snapshot && !archive.commits[snapshot]) {
+    const row = messages[slots[0]];
+    if (row && (row.swipes?.length ?? 1) === slots[1] && !row.variables?.[row.swipe_id ?? 0]?.[storageKey] &&
+        storage && storage.version !== 2 && storage.hashes[slots[2]] &&
+        readToken(storage.hashes[slots[2]]!) === textDigest(row.mes))
+      fail('STORAGE_MISSING', '当前快照对应的正式记录缺少或已丢失');
   }
   // Branch files may carry stale metadata heads for messages beyond the branch point.
   for (const [key, value] of Object.entries(base.heads)) if (archive.commits[value] && owners.has(key)) archive.heads[key] = value;
@@ -234,7 +251,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   /** Only history boundaries hydrate a whole chat. Ordinary callers resolve one row. */
   private hydrate(ctx: HostContext, messages: HostMessage[]): void {
     const storage = ctx.chatMetadata[this.storageKey]?.storage;
-    if (storage?.version === 3 || storage?.version === 4) expandPointers(messages, this.storageKey, storage);
+    if (storage?.version === 3 || storage?.version === 4) expandPointers(messages, this.storageKey, storage, ctx.chatMetadata[this.storageKey].version === '0.5-slots');
   }
   /** Existing replies already have an owner. Expand pointers once for the full replay. */
   replayTargets(start: number): { index: number; binding: Binding }[] {
@@ -280,6 +297,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     if (saved && saved.messageId === messageId && saved.swipeId === swipeId && saved.nativeIndex === nativeIndex && (!infoSaved?.headId || saved.headId === infoSaved.headId)) {
       return binding;
     }
+    delete extra[key]; // Newly bound, not yet persisted: survive cloning the save draft.
     extra[key] = { ...saved, messageId, swipeId, nativeIndex, ...(saved?.headId ? { headId: saved.headId } : {}) };
     delete extra[key].ref; delete extra[key].index;
     // A fresh overswipe must not inherit the previous reply's selected head.
@@ -299,8 +317,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
   }
   loadMemory(): Archive | undefined {
     const ctx = this.ctx();
-    this.hydrate(ctx, ctx.chat);
-    return archiveFromChat(ctx.chatMetadata, ctx.chat, this.storageKey);
+    return archiveFromChat(ctx.chatMetadata, ctx.chat, this.storageKey, true);
   }
   private async post(path: string, body: unknown): Promise<any> {
     const ctx = this.ctx();
@@ -381,6 +398,13 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         (untainted || !remote?.[1] || archive.sessionId !== incoming?.sessionId ||
           remoteHash !== this.nativeBaseline || !isGreetingSwipeRemoval(remote[1], body.chat[1], key)))
       fail('ARCHIVE_OWNERSHIP', `原生重新创建开场消息将丢失全部 ${key} 历史，已阻止保存；请重载聊天，或另开新聊天修改开场`);
+    if (body.chat.length === 2 && remote && remote.length > 2 && !incomingHash &&
+        remote[1]?.mes === body.chat[1].mes && remote[1]?.variables?.[remote[1].swipe_id ?? 0]?.[key]) {
+      const reason = '保留的开场缺少原有楼层变量，请检查其他脚本是否覆盖了变量';
+      this.onNotice?.('NATIVE_SAVE_STORAGE_DEGRADED', reason);
+      this.onDegraded?.('STORAGE_MISSING', reason);
+      return;
+    }
     if (remoteHash !== this.nativeBaseline && incomingHash !== remoteHash) {
       const conflict = covers(incoming, archive, this.written);
       if (conflict) {
@@ -476,7 +500,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         }
       }
     }
-    expandPointers(messages, key, metadata[key]?.storage);
+    expandPointers(messages, key, metadata[key]?.storage, metadata[key]?.version === '0.5-slots');
     const { commits: _commits, heads: _heads, ...header } = archive;
     metadata[key] = { ...header, geneses: storeGeneses(archive) };
     // 1.19 recreates an untainted one-message chat while editing/exporting a card.
@@ -524,7 +548,13 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     // The floor writer assigns all revisions and carries orphan ancestors once.
     metadata[key].storage = writeMessageVariableViews(messages, archive, key, this.storageVersion);
     metadata.variables = { ...metadata.variables, [key]: activeVariableView(archive.commits[activeHead]!, state) };
-    compactPointers(messages, key);
+    const anchor = messages.findIndex(m => m.extra?.[key]?.headId === activeHead);
+    metadata[key].version = '0.5-slots';
+    if (anchor >= 0) {
+      const row = messages[anchor]!;
+      metadata[key].slots = [anchor, row.swipes?.length ?? 1, row.variables[row.swipe_id ?? 0][key].commit.checks[3]];
+    }
+    stripBindings(messages, key);
     // Reject a draft that cannot carry every referenced commit into the actual file.
     const packed = archiveFromChat(metadata, messages, key);
     if (!packed || canonical(packed) !== canonical(archive)) fail('ARCHIVE_OWNERSHIP', '部分历史找不到可归档的消息/Swipe，拒绝保存');
@@ -600,9 +630,9 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     for (const [adapter, draft] of drafts) {
       const key = adapter.storageKey, messages = saved.slice(1) as HostMessage[];
       const confirmed = archiveFromChat(saved[0].chat_metadata, messages, key);
-      expandPointers(messages, key);
+      const savedId = storeToken(draft.commit.id);
       if (!confirmed || await hash(confirmed) !== checks.get(adapter)
-          || messages.find(m => m.extra?.[key]?.messageId === draft.binding.messageId)?.mes !== draft.text
+          || messages.find(m => m.variables?.[m.swipe_id ?? 0]?.[key]?.commit?.id === savedId)?.mes !== draft.text
           || canonical(variableViews(saved[0].chat_metadata, messages, key)) !== canonical(variableViews(chat[0].chat_metadata, chat.slice(1) as HostMessage[], key))) {
         fail('SAVE_VERIFY_FAILED', `${key} 联合保存回读不一致`);
       }
@@ -624,7 +654,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     }));
     await measure(this.performance, 'adapter.save', () => this.lock(kernelWriteLockKey(draft.binding.chatId), async () => {
       this.assertCurrent(draft.binding);
-      const sourceMessage = this.ctx().chat.find(m => m.extra?.[key]?.messageId === draft.binding.messageId);
+      const sourceMessage = this.currentMessage(draft.binding);
       const initialText = sourceMessage?.mes;
       if (this.blockTags !== false && draft.sourceTextDigest && (!sourceMessage || await hash(sourceMessage.mes) !== draft.sourceTextDigest)) fail('SOURCE_TEXT_CHANGED', '操作执行后原正文已变化，拒绝覆盖');
       const expectedMes = this.blockTags !== false ? draft.text : (sourceMessage?.mes ?? draft.text);
@@ -647,7 +677,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       const checkLive = () => {
         this.assertCurrent(draft.binding);
         const chat = this.ctx().chat;
-        if (draft.sourceTextDigest && this.blockTags !== false && chat.find(m => m.extra?.[key]?.messageId === draft.binding.messageId)?.mes !== initialText) {
+        if (draft.sourceTextDigest && this.blockTags !== false && this.currentMessage(draft.binding).mes !== initialText) {
           fail('SOURCE_TEXT_CHANGED', '保存期间原正文已改变');
         }
         for (const [messageId, { index, text, swipeId }] of inputs) {
@@ -681,7 +711,9 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       if (this.blockTags !== false && await hash(draft.text) !== draft.commit.textDigest && !operationsMatchCommit(draft.text, draft.commit, this.blockTags)) fail('SAVE_TEXT_MISMATCH', '候选正文与提交摘要不对应，拒绝保存');
       const chat = measureSync(this.performance, 'adapter.pack', () => this.pack(draft.archive, draft.binding, draft.text, state, draft.commit.id));
       const views = variableViews(chat[0].chat_metadata, chat.slice(1) as HostMessage[], key);
-      const viewsMatch = alreadySaved && remote && canonical(variableViews(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key)) === canonical(views)
+      const viewsMatch = alreadySaved && remote && remote[0].chat_metadata?.[key]?.version === chat[0].chat_metadata[key].version
+        && canonical(variableViews(remote[0].chat_metadata ?? {}, remote.slice(1) as HostMessage[], key)) === canonical(views)
+        && canonical(remote[0].chat_metadata?.[key]?.slots ?? null) === canonical(chat[0].chat_metadata[key].slots ?? null)
         && canonical(remote[0].chat_metadata?.[key]?.storage ?? null) === canonical(chat[0].chat_metadata[key].storage)
         && remote[0].chat_metadata?.tainted === true;
       checkLive();
@@ -698,11 +730,16 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         this.onNotice?.('SAVE_READBACK_SKIPPED', `保存已确认，但回读校验遇到临时网络错误：${err instanceof Error ? err.message : String(err)}`);
       }
       if (readback) {
-        const confirmed = archiveFromChat(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[], key);
-        if (!confirmed || await hash(confirmed) !== draftHash) fail('SAVE_VERIFY_FAILED', '保存后回读的历史与候选不一致');
+        const rows = readback.slice(1) as HostMessage[];
+        if (!viewsMatch) {
+          const confirmed = archiveFromChat(readback[0].chat_metadata ?? {}, rows, key);
+          if (!confirmed || await hash(confirmed) !== draftHash) fail('SAVE_VERIFY_FAILED', '保存后回读的历史与候选不一致');
+        }
         if (readback[0].chat_metadata?.tainted !== true) fail('SAVE_VERIFY_FAILED', '保存后的固定开场保护标记缺失');
-        expandPointers(readback.slice(1) as HostMessage[], key);
-        const savedMessage = (readback.slice(1) as HostMessage[]).find(m => m.extra?.[key]?.messageId === draft.binding.messageId);
+        // Check raw slots before any in-memory repair. A storage round-trip
+        // must not hide a write that only looks correct after realignment.
+        const savedId = storeToken(draft.commit.id);
+        const savedMessage = rows.find(m => m.variables?.[m.swipe_id ?? 0]?.[key]?.commit?.id === savedId);
         for (const { index, text } of inputs.values()) if ((readback[index + 1] as HostMessage)?.mes !== text) fail('SAVE_TEXT_MISMATCH', '重放后的正文回读不一致');
         if (!savedMessage || savedMessage.mes !== expectedMes) fail('SAVE_TEXT_MISMATCH', '保存后的正文与操作结果不对应');
         if (canonical(variableViews(readback[0].chat_metadata ?? {}, readback.slice(1) as HostMessage[], key)) !== canonical(views)) fail('VARIABLES_VERIFY_FAILED', '保存后楼层变量或聊天快照未完整回读');
@@ -716,7 +753,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
     this.baseline = draftHash;
     this.deletionSeen = false;
     const ctx = this.ctx();
-    expandPointers(chat.slice(1) as HostMessage[], key);
+    expandPointers(chat.slice(1) as HostMessage[], key, undefined, true);
     const liveByMessage = new Map<string, HostMessage>();
     for (const message of ctx.chat) {
       const msgId = message.extra?.[key]?.messageId ?? message.swipe_info?.find(s => s?.extra?.[key]?.messageId)?.extra?.[key]?.messageId;
@@ -729,7 +766,8 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
       const live = liveByMessage.get(msgId);
       if (!live) continue;
       live.extra ??= {};
-      if (saved.extra?.[key]) live.extra[key] = clone(saved.extra[key]); else delete live.extra[key];
+      delete live.extra[key];
+      if (saved.extra?.[key]) live.extra[key] = clone(saved.extra[key]);
       applyMessageVariableViews(live, saved, key);
       if (this.blockTags !== false && msgId === draft.binding.messageId) { live.mes = saved.mes; live.swipes = clone(saved.swipes); }
       if (Array.isArray(saved.swipe_info)) {
@@ -745,7 +783,7 @@ export class SillyTavern119Adapter implements ArchiveAdapter {
         }
       }
     }
-    expandPointers(ctx.chat, key, chat[0].chat_metadata[key]?.storage);
+    expandPointers(ctx.chat, key, chat[0].chat_metadata[key]?.storage, true);
     const metadata = { ...ctx.chatMetadata, tainted: true, [key]: clone(chat[0].chat_metadata[key]),
       variables: { ...ctx.chatMetadata.variables, [key]: clone(chat[0].chat_metadata.variables[key]) } };
     if (ctx.updateChatMetadata) ctx.updateChatMetadata(metadata, true); else Object.assign(ctx.chatMetadata, metadata);

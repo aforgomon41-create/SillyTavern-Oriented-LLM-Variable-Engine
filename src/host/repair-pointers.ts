@@ -1,12 +1,11 @@
-import { sha256 } from '@noble/hashes/sha2';
-import { bytesToHex } from '@noble/hashes/utils';
-import { canonical, fail } from '../json.js';
+import { textDigest } from './slot-bindings.js';
+import { fail } from '../json.js';
 import { floorBinding, readFloor, type ReadableStorage } from './storage.js';
 import type { HostMessage } from './sillytavern.js';
 import { readToken, storeToken } from './storage-tokens.js';
 
 function textMatches(text: string, digest: string) {
-  return 'sha256:' + bytesToHex(sha256(new TextEncoder().encode(canonical(text)))) === digest;
+  return textDigest(text) === digest;
 }
 
 // A host may reorder swipe_info and the corresponding variables in separate

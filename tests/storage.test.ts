@@ -31,7 +31,7 @@ test('正式楼层只存一份修订，公共上下文与历史操作共享且�
   const oldRecords = Object.fromEntries(Object.entries(archive.commits).filter(([, record]) => headKey(record.binding) === headKey(owner)));
   const oldPointer = { messageId: owner.messageId, swipeId: owner.swipeId, nativeIndex: 0, headId: head.id, commits: oldRecords };
   const legacyBytes = bytes(oldPointer) * 2 + bytes(messageVariableView(head));
-  const compactBytes = bytes(message.extra.solve) + bytes(message.swipe_info[0].extra.solve) + bytes(message.variables[0].solve);
+  const compactBytes = bytes(message.variables[0].solve);
   assert.ok(compactBytes < legacyBytes / 2, `${compactBytes} should be less than half of ${legacyBytes}`);
   c.dispose();
 });

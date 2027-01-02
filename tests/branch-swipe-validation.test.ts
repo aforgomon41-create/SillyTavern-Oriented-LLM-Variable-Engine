@@ -312,6 +312,13 @@ test('6. storage v3 指针容错：非激活槽缺失/克隆重复自动剔除�
   const head1 = c.runtime.headId;
   c.dispose();
 
+  // Simulate an old archive carrying redundant compact pointers.
+  const oldHeader = env.files.get(env.ctx.chatId)![0].chat_metadata.solve;
+  oldHeader.version = '0.5'; delete oldHeader.slots;
+  const oldRow = env.files.get(env.ctx.chatId)![idx + 1];
+  oldRow.extra.solve = { ref: oldRow.variables[1].solve.commit.id, index: 1 };
+  oldRow.swipe_info[0].extra.solve = { ref: oldRow.variables[0].solve.commit.id };
+  oldRow.swipe_info[1].extra.solve = { ...oldRow.extra.solve };
   // (a) Wipe inactive swipe 0's variables slot while keeping swipe_info[0].extra.solve.ref, plus add a cloned duplicate slot 2
   const file = structuredClone(env.files.get(env.ctx.chatId)!);
   const fMsg = file[idx + 1];
