@@ -27,7 +27,9 @@ console.log(kernel.version, kernel.abiVersion, kernel.abiMinor, kernel.listNames
 
 默认继续写格式 3。只有所有设备均已更新到支持格式 4 的版本，才建议显式开启 `storageVersion: 4`。升级前请备份聊天。
 
-## 预设内置离线内核（未发布）
+## 预设内置离线内核（0.11.0）
+
+本版发行包可直接离线启动。未固定发布公钥时，离线入口继续使用内置版本，不会自动替换内核。
 
 将构建产物 `kernel-offline.min.js` 作为本地 ES 模块随预设一起打包。它已经含有一份 Gzip 压缩的内核，不需要额外下载加载器、解压库或内核文件。请保留许可及第三方声明。原来的 `kernel-loader.min.js` 适用于 HTTPS 在线加载，入口函数保持兼容。两种入口共用宿主页的单一内核与加载锁，建议由预设先启动离线入口。
 
